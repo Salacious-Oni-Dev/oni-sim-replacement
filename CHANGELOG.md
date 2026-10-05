@@ -3,6 +3,20 @@
 Notable changes to this repository, newest first. All SDK repositories share one version
 number per release; see [Compatibility](https://github.com/Salacious-Oni-Dev/oni-sdk-docs/blob/main/guides/compatibility.md).
 
+## 0.1.0-alpha.1.1 (2026-10-04)
+
+A fix release for this repository only; the other SDK repositories stay at 0.1.0-alpha.1.
+Supported game build: 744825.
+
+- A dug tile could stay in place until the world was reloaded. When a cell was dug the
+  simulation emptied it but left it holding element index 0, which is a solid. A cell's solidity
+  is read from its element with no mass test, so the emptied cell still counted as solid: the
+  game was never told the cell had opened, the tile kept being drawn, and the dig was sent again
+  every frame until the world was reloaded. The ore was always handed back in full, so no mass
+  was lost; only the cell's state was wrong. The emptied cell now holds vacuum and is announced
+  open on the next frame, as the game's own library does. The offline `dig` scenario now checks
+  both the element and the announcement.
+
 ## 0.1.0-alpha.1 (2026-10-01)
 
 First public release. Supported game build: 744825.

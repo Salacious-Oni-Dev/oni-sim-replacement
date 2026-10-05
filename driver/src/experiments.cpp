@@ -787,9 +787,10 @@ void ScenarioDisplace(const Tables& t, int ticks) {
 // spawns less than it removed, that is real mass deletion on an extremely common
 // player action.
 void ScenarioDig(const Tables& t, int ticks) {
-  uint16_t oxygen, granite;
+  uint16_t oxygen, granite, vacuum;
   if (!Resolve(t, kOxygen, "Oxygen", &oxygen) ||
-      !Resolve(t, kGranite, "Granite", &granite)) {
+      !Resolve(t, kGranite, "Granite", &granite) ||
+      !Resolve(t, kVacuum, "Vacuum", &vacuum)) {
     return;
   }
 
@@ -815,7 +816,12 @@ void ScenarioDig(const Tables& t, int ticks) {
   }
   printf("  digging 40 cells holding %.3f kg\n", dug_grid_mass);
 
+  // The game learns a cell is open only from `solidInfo`, so every dug cell must both hold
+  // vacuum and be announced open; Klei's DLL announces all 40 on the first frame. A dug cell
+  // left holding element index 0 is a 0 kg solid: nothing is announced, and the tile stays
+  // drawn in the live game until the world is reloaded. This checks for both.
   Ledger ledger;
+  std::vector<uint8_t> announced_open(w.Count(), 0);
   for (int i = 0; i < ticks; ++i) {
     g = Tick(w, &visible);
     if (!g) {
@@ -823,7 +829,25 @@ void ScenarioDig(const Tables& t, int ticks) {
       return;
     }
     Account(g, &ledger);
+    for (int j = 0; j < g->numSolidInfo; ++j) {
+      const int c = g->solidInfo[j].cellIdx;
+      if (c >= 0 && c < static_cast<int>(w.Count())) announced_open[c] = g->solidInfo[j].isSolid ? 0 : 1;
+    }
   }
+  int not_vacuum = 0, not_announced = 0;
+  for (int y = 5; y < 9; ++y) {
+    for (int x = 5; x < 15; ++x) {
+      const int c = w.Cell(x, y);
+      if (g->elementIdx[c] != vacuum) {
+        if (!not_vacuum) printf("  dug cell (%d,%d) holds element %u, not Vacuum (%u)\n", x, y,
+                                g->elementIdx[c], vacuum);
+        ++not_vacuum;
+      }
+      if (!announced_open[c]) ++not_announced;
+    }
+  }
+  printf("  dug cells: %d of 40 not Vacuum, %d of 40 never announced open -- %s\n", not_vacuum,
+         not_announced, not_vacuum || not_announced ? "FAIL" : "PASS");
   const Totals after = Measure(g, w.Count(), t);
   printf("  ore handed to the game: %.3f kg (dug cells held %.3f kg)\n", ledger.out_ore,
          dug_grid_mass);

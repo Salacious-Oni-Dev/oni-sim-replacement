@@ -969,7 +969,15 @@ void ApplyDig(const Sim::Pending& p) {
   // Charged whether or not the event was skipped: `skipEvent` withholds the announcement,
   // not the mass, and the cell is emptied either way.
   g->world.NoteDug(e.mass);
+  // The emptied cell holds VACUUM, not element index 0. `PhaseEntry{}` alone would leave index
+  // 0, which in the live element table is a solid; vacuum has its own index. Projection solidity
+  // is `IsSolid(element)` with no mass test (projection.h), so a 0 kg solid still reads as solid:
+  // the cell would never announce a `solidInfo`, `Grid.Solid` would stay set, the tile would keep
+  // being drawn and the game would re-send the Dig every frame until the world was reloaded.
+  // Klei's DLL leaves vacuum and announces the cell open on the next frame
+  // (`experiments --scenario dig` checks both the element and the announcement).
   e = PhaseEntry{};
+  e.element = g->elements.VacuumIndex();
   g->world.MutableDisease(cell) = SaveDisease{};
   g->world.MutableDiseaseIdx(cell) = 0xFF;
   if (m.callbackIdx >= 0) g->callbacks.push_back(CallbackInfo{m.callbackIdx});
