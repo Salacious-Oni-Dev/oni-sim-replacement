@@ -22,12 +22,13 @@ x86_64-w64-mingw32-g++ "${FLAGS[@]}" -o build/experiments.exe src/experiments.cp
 x86_64-w64-mingw32-g++ "${FLAGS[@]}" -o build/savefmt.exe src/savefmt.cpp
 x86_64-w64-mingw32-g++ "${FLAGS[@]}" -o build/diffsim.exe src/diffsim.cpp
 x86_64-w64-mingw32-g++ "${FLAGS[@]}" -o build/vftest.exe src/vftest.cpp
+x86_64-w64-mingw32-g++ "${FLAGS[@]}" -o build/drainflake.exe src/drainflake.cpp
 x86_64-w64-mingw32-g++ "${FLAGS[@]}" -o build/worldgen_test.exe src/worldgen_test.cpp
 # Winsock: kproftest drives the kprofiler HTTP listener and runs a /datablock sink.
 x86_64-w64-mingw32-g++ "${FLAGS[@]}" -o build/kproftest.exe src/kproftest.cpp -lws2_32
 
-# bench and gastest compile the sim's kernels into themselves, so they use the flags
-# sim/build.sh uses — timing (bench) or testing (gastest) -O1 code would exercise
+# bench, gastest, hydrotest and ignitiontest compile the sim's kernels into themselves, so
+# they use the flags sim/build.sh uses — timing (bench) or testing (gastest) -O1 code would exercise
 # something that never ships. These three flags must stay in step with sim/build.sh, which
 # documents why each one is there; changing them here alone makes bench measure a binary the
 # game will never run.
@@ -36,5 +37,13 @@ x86_64-w64-mingw32-g++ "${SIMFLAGS[@]}" -std=c++17 -static-libgcc -static-libstd
   -Wall -Wextra -o build/bench.exe src/bench.cpp
 x86_64-w64-mingw32-g++ "${SIMFLAGS[@]}" -std=c++17 -static-libgcc -static-libstdc++ \
   -Wall -Wextra -o build/gastest.exe src/gastest.cpp
+x86_64-w64-mingw32-g++ "${SIMFLAGS[@]}" -std=c++17 -static-libgcc -static-libstdc++ \
+  -Wall -Wextra -o build/hydrotest.exe src/hydrotest.cpp
+x86_64-w64-mingw32-g++ "${SIMFLAGS[@]}" -std=c++17 -static-libgcc -static-libstdc++ \
+  -Wall -Wextra -o build/ignitiontest.exe src/ignitiontest.cpp
+x86_64-w64-mingw32-g++ "${SIMFLAGS[@]}" -std=c++17 -static-libgcc -static-libstdc++ \
+  -Wall -Wextra -o build/thermalgas.exe src/thermalgas.cpp
+x86_64-w64-mingw32-g++ "${SIMFLAGS[@]}" -std=c++17 -static-libgcc -static-libstdc++ \
+  -Wall -Wextra -o build/stepflowtest.exe src/stepflowtest.cpp
 
-echo "built build/driver.exe build/replay.exe build/experiments.exe build/savefmt.exe build/diffsim.exe build/vftest.exe build/worldgen_test.exe build/kproftest.exe build/bench.exe build/gastest.exe"
+echo "built build/driver.exe build/replay.exe build/experiments.exe build/savefmt.exe build/diffsim.exe build/vftest.exe build/drainflake.exe build/worldgen_test.exe build/kproftest.exe build/bench.exe build/gastest.exe build/hydrotest.exe build/ignitiontest.exe build/thermalgas.exe build/stepflowtest.exe"

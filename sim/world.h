@@ -13,6 +13,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -273,11 +274,21 @@ class ElementTable {
                                                      /*arity=*/1, /*first_party=*/true, &error);
     can_condense_attr_ = attributes_.Register(ext::kAttrCanCondense, ext::kExtF32,
                                               /*arity=*/1, /*first_party=*/true, &error);
-    // Physical latent heats (D3). Read by `LatentEnergyOfTransition` (physics.h) inside the
+    // Physical latent heats. Read by `LatentEnergyOfTransition` (physics.h) inside the
     // planetary accumulator only, so it is registered here for the same fixed-index reason and
     // left unseeded for the same vanilla-by-default reason as the four above.
     latent_fusion_attr_ = attributes_.Register(ext::kAttrLatentFusion, ext::kExtF32,
                                                /*arity=*/1, /*first_party=*/true, &error);
+    // Combustion. Read by `StepAutoIgnitionScan` (sim/ignition.h), so fixed here for the same
+    // reason as every attribute above, and unseeded for the same vanilla-by-default reason: no
+    // element carries `sim.autoignition_k` until the managed side pushes one, and until then the
+    // scan returns before reading a cell.
+    autoignition_k_attr_ = attributes_.Register(ext::kAttrAutoIgnitionK, ext::kExtF32,
+                                                /*arity=*/1, /*first_party=*/true, &error);
+    autoignition_min_kg_attr_ = attributes_.Register(ext::kAttrAutoIgnitionMinKg, ext::kExtF32,
+                                                     /*arity=*/1, /*first_party=*/true, &error);
+    oxidiser_attr_ = attributes_.Register(ext::kAttrOxidiser, ext::kExtF32,
+                                          /*arity=*/1, /*first_party=*/true, &error);
     SeedDefaultMolecularMasses();
   }
 
@@ -483,6 +494,15 @@ class ElementTable {
   int32_t LiquidDensityAttribute() const { return liquid_density_attr_; }
   int32_t MinLiquidPressureAttribute() const { return min_liquid_pressure_attr_; }
   int32_t CanCondenseAttribute() const { return can_condense_attr_; }
+  int32_t AutoIgnitionKAttribute() const { return autoignition_k_attr_; }
+  int32_t AutoIgnitionMinKgAttribute() const { return autoignition_min_kg_attr_; }
+  int32_t OxidiserAttribute() const { return oxidiser_attr_; }
+  // Combustion's O(1) gate, the same shape as `AnyCondensationRules`: an empty key list means
+  // no element is a fuel, so `StepAutoIgnitionScan` has nothing to find and reads no cell.
+  bool AnyAutoIgnition() const {
+    const ext::ElementAttributeRegistry::Attribute* a = attributes_.At(autoignition_k_attr_);
+    return a != nullptr && !a->keys.empty();
+  }
   int32_t LatentFusionAttribute() const { return latent_fusion_attr_; }
 
   // O(1), and the reason `StepStateChange` is not measurably slower than it was.
@@ -609,6 +629,9 @@ class ElementTable {
   int32_t min_liquid_pressure_attr_ = -1;  // cell condensation rule
   int32_t can_condense_attr_ = -1;         // cell condensation rule
   int32_t latent_fusion_attr_ = -1;        // physical latent heats
+  int32_t autoignition_k_attr_ = -1;       // combustion
+  int32_t autoignition_min_kg_attr_ = -1;  // combustion
+  int32_t oxidiser_attr_ = -1;             // combustion
   uint32_t generation_ = 0;
 };
 
@@ -748,6 +771,47 @@ inline std::vector<DiseaseEntry>& DiseaseSweepStart() {
   return start;
 }
 
+// ext::kSetMultiDiseasePolicy. One disease a cell holds BEYOND THE FIRST.
+//
+// Slot 0 is not here. It stays in `disease_`, `disease_idx_`, `disease_accum_` and
+// `disease_infest_`, which is the whole reason the facade costs no ABI: every existing
+// reader -- the projection, the save blob, `DiseaseIdx`, the published arrays -- keeps
+// reading exactly the array it reads today, and the invariant that slot 0 holds the
+// DOMINANT disease is what makes that array still mean what it meant.
+//
+// Slots 1..kDiseaseSlots-1 live in `disease_slots_`, interleaved `[p * kExtraDiseaseSlots + s]`
+// so a cell's slots share cache lines with each other rather than with its neighbours'. The
+// vector is EMPTY unless the policy is on: a world running vanilla pays nothing for this, not
+// even an allocation, which is what lets the constant be 8 rather than a number chosen to be
+// affordable when nobody asked for it.
+struct DiseaseSlotEntry {
+  int32_t count = 0;
+  float   accum = 0.0f;
+  uint8_t idx = 0xFF;
+  uint8_t infest = 0;
+};
+
+// Slots past the first. `ext::kDiseaseSlots` counts slot 0, which lives elsewhere.
+inline constexpr int kExtraDiseaseSlots = ext::kDiseaseSlots - 1;
+static_assert(kExtraDiseaseSlots == kSaveMaxExtraDiseaseSlots,
+              "saveblob.h's disease slot section bounds a slot number by its own constant");
+
+// One extra slot a load read and has not yet put into the world (`World::PendingDiseaseSlots`).
+// `entry.cell` is this world's padded index, not the blob's. `slot0_hash` is the disease the
+// blob had in the same cell's slot 0: the entry belongs beside that disease and no other.
+struct PendingDiseaseSlot {
+  SaveDiseaseSlot entry;
+  int32_t slot0_hash;
+};
+
+// The pair sweep's snapshot of those extra slots, the twin of `DiseaseSweepStart` above and
+// taken at the same instant by the same refresh. Separate rather than a widened `DiseaseEntry`
+// for the reason the storage is separate: the vanilla path must not grow a byte.
+inline std::vector<DiseaseSlotEntry>& DiseaseSweepStartSlots() {
+  static thread_local std::vector<DiseaseSlotEntry> start;
+  return start;
+}
+
 // The same shape, one substep-phase earlier: `UpdatePressure`'s inline germ transfer
 // reads the *count* it prices its fraction against from a snapshot too —
 // `Disease::AddDiseaseToCell`'s live grid is distinct from the snapshot the divide reads,
@@ -760,6 +824,49 @@ inline std::vector<DiseaseEntry>& DiseaseSweepStart() {
 inline std::vector<DiseaseEntry>& GasDiseaseSweepStart() {
   static thread_local std::vector<DiseaseEntry> start;
   return start;
+}
+
+// The extra slots' half of that same instant, and the twin of `DiseaseSweepStartSlots` for
+// the gas pass rather than the liquid one.
+//
+// IT EXISTS BECAUSE SLOT 0 IS PRICED FROM A SNAPSHOT AND THE OTHER SEVEN HAVE TO BE PRICED
+// THE SAME WAY. `UpdatePressure`'s germ transfer runs three times for one source cell -- once
+// per neighbour direction -- and each hit multiplies `frac` by the START-of-substep count
+// while decrementing the LIVE one. Read the extra slots live instead and the three hits price
+// against a shrinking number, so a partial-fraction transfer moves a geometrically decaying
+// share where slot 0 moves a flat one: the same disease in slot 0 and in slot 1 would leave a
+// cell at two different rates. It is also the shape an earlier `germvac` defect came from,
+// where a destination became an undrained source for its own next pair inside one sweep.
+//
+// Free until a cell overflows: `RefreshDiseaseSlotSnapshot` returns on the monotone latch.
+inline std::vector<DiseaseSlotEntry>& GasDiseaseSweepStartSlots() {
+  static thread_local std::vector<DiseaseSlotEntry> start;
+  return start;
+}
+
+// WHICH GRID A SLOT SNAPSHOT WAS TAKEN FROM. The two
+// slot snapshots above are thread_local and outlive their grid, and with the latch clear
+// `RefreshDiseaseSlotSnapshot` keeps one that is the right size rather than copying. Before
+// this, an `Allocate` of the same padded size (a load, a new world) reset the latch and left
+// both snapshots holding the previous grid's slots, and the first mid-sweep overflow priced its
+// transfer against them: 800 germs became 40,000 in the gastest arm that found it. Clearing them
+// in `Allocate` would not do: `AllocateCells` is applied on the game's thread and the sweeps run
+// on the worker, so it would clear the wrong thread's copy. Instead every grid carries an epoch
+// (`World::SlotEpoch`, unique across worlds, renewed by `Allocate` and `SetMultiDisease`) and each
+// snapshot remembers the epoch it was filled for; a mismatch is a snapshot of another grid.
+inline uint64_t NextSlotEpoch() {
+  static std::atomic<uint64_t> next{0};
+  return ++next;
+}
+
+// The epoch each snapshot was filled for, kept beside it on the same thread. Any other vector
+// passed to `RefreshDiseaseSlotSnapshot` (tests build their own) shares one spare entry, which
+// can only cost it an unneeded reset to empty, never a stale read.
+inline uint64_t& SlotSnapshotEpoch(const std::vector<DiseaseSlotEntry>& snap) {
+  static thread_local uint64_t liquid = 0, gas = 0, other = 0;
+  if (&snap == &DiseaseSweepStartSlots()) return liquid;
+  if (&snap == &GasDiseaseSweepStartSlots()) return gas;
+  return other;
 }
 
 // ------------------------------------------------------- refreshing a snapshot per region
@@ -899,6 +1006,45 @@ class World {
       // gas behaves. A mod that wants a different rate, or none, sends `ext::kSetPayloadMixing`.
       ext_cells_.SetMixShare(dissolved_mass_prop_, ext::kPayloadMixingDefaultShare);
     }
+    // Odour: odour, AFTER dissolved gas so every blob order above is unchanged. The sim
+    // owns it, so it rides gas, mixes and decays from the start rather than waiting for a
+    // message; the three rates are `ext::kSetPayloadDecay`'s placeholders, which a gameplay mod
+    // replaces by sending that message. Mixing takes the house share for the reason dissolved gas
+    // does: 0.125 is what both of vanilla's gas sweeps move per pair.
+    odour_prop_ = ext_cells_.Register(ext::kOdourProperty, ext::kExtF32, ext::kSaved,
+                                      ext::kOdourLanes, 0u, /*first_party=*/true,
+                                      &ext_registration_error_);
+    if (odour_prop_ >= 0) {
+      ext_cells_.SetFollowsGasMass(odour_prop_, true);
+      ext_cells_.SetMixShare(odour_prop_, ext::kPayloadMixingDefaultShare);
+      ext_cells_.SetDecay(odour_prop_, ext::kOdourFunk, ext::kOdourDefaultHalfLifeFunk,
+                          ext::kOdourDefaultFloor);
+      ext_cells_.SetDecay(odour_prop_, ext::kOdourStink, ext::kOdourDefaultHalfLifeStink,
+                          ext::kOdourDefaultFloor);
+      ext_cells_.SetDecay(odour_prop_, ext::kOdourRot, ext::kOdourDefaultHalfLifeRot,
+                          ext::kOdourDefaultFloor);
+    }
+    // Smoke: particulate and the deposit it settles into, AFTER odour so every blob order
+    // above is unchanged, deposit first so the particulate can name it. The sim owns both, so the
+    // particulate rides gas conserved, mixes at the house share and settles at the placeholder
+    // rates from the start; a gameplay mod replaces the rates with `ext::kSetGasPayloadSettle`.
+    deposit_prop_ = ext_cells_.Register(ext::kDepositProperty, ext::kExtF32, ext::kSaved,
+                                        ext::kParticulateLanes, 0u, /*first_party=*/true,
+                                        &ext_registration_error_);
+    particulate_prop_ = ext_cells_.Register(ext::kParticulateProperty, ext::kExtF32, ext::kSaved,
+                                            ext::kParticulateLanes, 0u, /*first_party=*/true,
+                                            &ext_registration_error_);
+    if (particulate_prop_ >= 0 && deposit_prop_ >= 0) {
+      ext_cells_.SetFollowsGasMass(particulate_prop_, true, /*conserved=*/true);
+      ext_cells_.SetMixShare(particulate_prop_, ext::kPayloadMixingDefaultShare);
+      const float m = ext::kParticulateDefaultSurfaceMultiplier;
+      ext_cells_.SetSettle(particulate_prop_, ext::kParticulateSoot,
+                           ext::kParticulateDefaultHalfLifeSoot, m, deposit_prop_);
+      ext_cells_.SetSettle(particulate_prop_, ext::kParticulateAsh,
+                           ext::kParticulateDefaultHalfLifeAsh, m, deposit_prop_);
+      ext_cells_.SetSettle(particulate_prop_, ext::kParticulateDust,
+                           ext::kParticulateDefaultHalfLifeDust, m, deposit_prop_);
+    }
   }
 
   // Empty unless a first-party registration above was refused. See the constructor.
@@ -929,6 +1075,18 @@ class World {
     disease_idx_.assign(n, 0xFF);
     disease_accum_.assign(n, 0.0f);
     disease_infest_.assign(n, 0);
+    // ext::kSetMultiDiseasePolicy. Sized here as well as in `SetMultiDisease`, because the
+    // policy outlives the world: a mod sends it once and the game then reallocates on every
+    // new world and every load, which would leave the kernels looking at slots for the
+    // previous grid's cell count.
+    if (multi_disease_) {
+      disease_slots_.assign(n * static_cast<size_t>(kExtraDiseaseSlots), DiseaseSlotEntry{});
+      slots_maybe_used_ = false;
+    }
+    // A new grid: no slot snapshot taken before this line describes it. See `SlotSnapshotEpoch`.
+    slot_epoch_ = NextSlotEpoch();
+    // A fresh grid inherits no loaded slots: they were addressed to the grid being replaced.
+    pending_disease_slots_.clear();
     backwall_.assign(n, SaveBackwall{});
     properties_.assign(n, 0);
     // 255, not 0. `CellSOA::GetInsulationValue` squares this over 255^2, so 0 zeroes solid
@@ -959,7 +1117,8 @@ class World {
     RefreshLiquidPayload();
     payload_released_.clear();
     payload_consumed_.clear();
-    // The gas-mixture per-cell state, sized and zeroed.
+    extra_disease_consumed_.clear();
+    // Sized and zeroed here.
     gas_dirty_.assign(n, 0);
     gas_sleeping_.assign(n, 0);
 
@@ -1199,6 +1358,9 @@ class World {
   // simulated in the grid instead. `diffsim` sends 1; the game sends 0 in normal play and 1
   // from worldgen.
   bool Headless() const { return headless_; }
+  // Offline suites only: a test world that has not been through `kAllocate`'s payload. The game
+  // and diffsim set it from that message, above.
+  void SetHeadlessForTest(bool headless) { headless_ = headless; }
 
   // The active region, from `NewGameFrame`.
   //
@@ -1417,6 +1579,30 @@ class World {
     pending_world_offsets_.push_back(o);
     world_offsets_.push_back(o);
   }
+  // `SimData::FreeGridCells`, the inverse: after vacuuming the freed rectangle it
+  // walks its list of world offsets front to back and erases the FIRST entry equal to the message's
+  // `{x, y, w, h}` (comparing sizeY, sizeX, offsetX, offsetY), and erases
+  // nothing when none matches. Immediate, like `AddWorldOffset`, and from both lists for the same
+  // reason: a later promote must not bring the rectangle back.
+  //
+  // The erase is what keeps every later world's index right. A world index is a POSITION in this
+  // list (`WorldIndexOfRegion`, and `ext::SetWorldEnvironmentMessage::worldIndex`), and the game
+  // drops the deleted world from `ClusterManager.m_worldContainers` in the same breath, so both
+  // sides shift down together. Without it every world after a destroyed rocket interior read the
+  // record of the world before it until the next load.
+  void RemoveWorldOffset(const WorldOffset& o) {
+    auto erase_first = [&o](std::vector<WorldOffset>* v) {
+      for (size_t i = 0; i < v->size(); ++i) {
+        const WorldOffset& e = (*v)[i];
+        if (e.x == o.x && e.y == o.y && e.w == o.w && e.h == o.h) {
+          v->erase(v->begin() + static_cast<ptrdiff_t>(i));
+          return;
+        }
+      }
+    };
+    erase_first(&world_offsets_);
+    if (!pending_world_offsets_.empty()) erase_first(&pending_world_offsets_);
+  }
   void PromoteWorldOffsets() {
     if (pending_world_offsets_.empty()) return;
     world_offsets_ = pending_world_offsets_;
@@ -1590,18 +1776,49 @@ class World {
     // reads it once per property per PAIR, and a pair is two cells, so the registry lookup would
     // be the dominant cost of a kernel whose actual work is two multiplies.
     float mix_share;
+    // Odour, gas-carried entries only (null / 0 on a liquid one): the registry's
+    // per-component half-lives and the property's floor, hoisted with the rest.
+    const float* decay_half_life = nullptr;
+    float decay_floor = 0.0f;
+    // Smoke, gas-carried entries only. `conserved`: a gasless cell's amount moves into
+    // `settle_data` (or stays, when that is null) instead of being zeroed. `settle_data` is the
+    // target's float array, hoisted here and NULL when the registry's target has since become a
+    // carrier itself -- a target that moves is not a place to put things down.
+    bool conserved = false;
+    float* settle_data = nullptr;
+    const float* settle_half_life = nullptr;
+    float settle_surface_multiplier = 1.0f;
   };
 
-  // Rebuilds the hoisted list from the registry's flags. After `Allocate` and after a transport
-  // message; nothing else changes the set.
+  // Rebuilds the hoisted lists from the registry's flags -- the liquid one and, since hygiene
+  // Layer B, its gas twin. After `Allocate` and after a transport, mixing or decay message;
+  // nothing else changes either set. One function for both so that no caller can refresh one
+  // and leave the other stale.
   void RefreshLiquidPayload() {
     payload_props_.clear();
+    gas_payload_props_.clear();
     size_t lanes = 0;
     for (int32_t i = 0; i < ext_cells_.Count(); ++i) {
       const ext::CellPropertyRegistry::Property* p = ext_cells_.At(i);
-      if (p == nullptr || !p->follows_liquid_mass) continue;
+      if (p == nullptr || !(p->follows_liquid_mass || p->follows_gas_mass)) continue;
       float* data = ext_cells_.MutableF32(i);
       if (data == nullptr) continue;
+      if (p->follows_gas_mass) {
+        PayloadProperty e{i, p->arity, data, p->mix_share, p->decay_half_life.data(),
+                          p->decay_floor};
+        e.conserved = p->conserved_gas;
+        if (e.conserved) {
+          const ext::CellPropertyRegistry::Property* t = ext_cells_.At(p->settle_target);
+          if (t != nullptr && !t->follows_liquid_mass && !t->follows_gas_mass &&
+              t->arity == p->arity) {
+            e.settle_data = ext_cells_.MutableF32(p->settle_target);
+          }
+          e.settle_half_life = p->settle_half_life.data();
+          e.settle_surface_multiplier = p->settle_surface_multiplier;
+        }
+        gas_payload_props_.push_back(e);
+        continue;
+      }
       payload_props_.push_back({i, p->arity, data, p->mix_share});
       lanes += static_cast<size_t>(p->arity);
     }
@@ -1609,6 +1826,87 @@ class World {
   }
 
   const std::vector<PayloadProperty>& PayloadProperties() const { return payload_props_; }
+
+  // The arithmetic of the movers below, over whichever hoisted list a caller names. The liquid
+  // functions were these loops inline until odour gave them a gas twin; the float
+  // operations are the same ones in the same order, so the liquid path is bit-identical.
+  static void PayloadMoveOver(const std::vector<PayloadProperty>& list, size_t src, size_t dst,
+                              float fraction) {
+    for (const PayloadProperty& p : list) {
+      float* s = p.data + src * static_cast<size_t>(p.arity);
+      float* d = p.data + dst * static_cast<size_t>(p.arity);
+      for (int32_t c = 0; c < p.arity; ++c) {
+        if (s[c] == 0.0f) continue;
+        const float m = fraction >= 1.0f ? s[c] : s[c] * fraction;
+        s[c] -= m;
+        d[c] += m;
+      }
+    }
+  }
+
+  static void PayloadSwapOver(const std::vector<PayloadProperty>& list, size_t a, size_t b) {
+    for (const PayloadProperty& p : list) {
+      float* x = p.data + a * static_cast<size_t>(p.arity);
+      float* y = p.data + b * static_cast<size_t>(p.arity);
+      for (int32_t c = 0; c < p.arity; ++c) std::swap(x[c], y[c]);
+    }
+  }
+
+  // Each side gives `share` of what it holds to the other: `x_a' = (1-share)*x_a + share*x_b`,
+  // and symmetrically. One net number per lane is computed, subtracted from one side and added
+  // to the other, so the sum is exact up to the rounding of those two floats, as in
+  // `PayloadMoveOver`. `share` is in [0, 0.5]; neither side can go negative.
+  static void PayloadExchangeOver(const std::vector<PayloadProperty>& list, size_t a, size_t b,
+                                  float share) {
+    for (const PayloadProperty& p : list) {
+      float* x = p.data + a * static_cast<size_t>(p.arity);
+      float* y = p.data + b * static_cast<size_t>(p.arity);
+      for (int32_t c = 0; c < p.arity; ++c) {
+        if (x[c] == y[c]) continue;
+        const float to_a = share * (y[c] - x[c]);
+        x[c] += to_a;
+        y[c] -= to_a;
+      }
+    }
+  }
+
+  static void PayloadMixPairOver(const std::vector<PayloadProperty>& list, size_t a, size_t b,
+                                 float mass_a, float mass_b) {
+    const float total_mass = mass_a + mass_b;
+    if (!(total_mass > 0.0f)) return;
+    const float share_a = mass_a / total_mass;
+    for (const PayloadProperty& p : list) {
+      if (!(p.mix_share > 0.0f)) continue;
+      MixLanes(p.data + a * static_cast<size_t>(p.arity), p.data + b * static_cast<size_t>(p.arity),
+               p.arity, share_a, p.mix_share);
+    }
+  }
+
+  // One property's components of one pair, one step of `mix_share` towards equal amount per
+  // kilogram. Shared by the liquid pair above and the gas sweep in `payload_mix.h`, which walks
+  // one property at a time and so calls this directly.
+  static void MixLanes(float* x, float* y, int32_t arity, float share_a, float mix_share) {
+    for (int32_t c = 0; c < arity; ++c) {
+      const float qa = x[c];
+      const float qb = y[c];
+      if (qa == 0.0f && qb == 0.0f) continue;
+      // What `a` would hold if the pair were uniform, minus what it holds now.
+      const float gap = (qa + qb) * share_a - qa;
+      if (gap > 0.0f) {
+        float m = gap * mix_share;
+        if (m > qb) m = qb;
+        if (!(m > 0.0f)) continue;
+        y[c] -= m;
+        x[c] += m;
+      } else if (gap < 0.0f) {
+        float m = -gap * mix_share;
+        if (m > qa) m = qa;
+        if (!(m > 0.0f)) continue;
+        x[c] -= m;
+        y[c] += m;
+      }
+    }
+  }
 
   bool PayloadActive() const {
     for (const PayloadProperty& p : payload_props_) {
@@ -1621,25 +1919,12 @@ class World {
   // cell that gave away all its liquid keeps no rounding residue.
   void PayloadMove(size_t src, size_t dst, float fraction) {
     if (!PayloadActive() || src == dst || !(fraction > 0.0f)) return;
-    for (const PayloadProperty& p : payload_props_) {
-      float* s = p.data + src * static_cast<size_t>(p.arity);
-      float* d = p.data + dst * static_cast<size_t>(p.arity);
-      for (int32_t c = 0; c < p.arity; ++c) {
-        if (s[c] == 0.0f) continue;
-        const float m = fraction >= 1.0f ? s[c] : s[c] * fraction;
-        s[c] -= m;
-        d[c] += m;
-      }
-    }
+    PayloadMoveOver(payload_props_, src, dst, fraction);
   }
 
   void PayloadSwap(size_t a, size_t b) {
     if (!PayloadActive()) return;
-    for (const PayloadProperty& p : payload_props_) {
-      float* x = p.data + a * static_cast<size_t>(p.arity);
-      float* y = p.data + b * static_cast<size_t>(p.arity);
-      for (int32_t c = 0; c < p.arity; ++c) std::swap(x[c], y[c]);
-    }
+    PayloadSwapOver(payload_props_, a, b);
   }
 
   // Evens two neighbouring cells' payload out, one step towards equal CONCENTRATION -- the
@@ -1659,33 +1944,96 @@ class World {
   // what the giving cell actually holds before anything is written.
   void PayloadMixPair(size_t a, size_t b, float mass_a, float mass_b) {
     if (!PayloadActive() || a == b) return;
-    const float total_mass = mass_a + mass_b;
-    if (!(total_mass > 0.0f)) return;
-    const float share_a = mass_a / total_mass;
-    for (const PayloadProperty& p : payload_props_) {
-      if (!(p.mix_share > 0.0f)) continue;
-      float* x = p.data + a * static_cast<size_t>(p.arity);
-      float* y = p.data + b * static_cast<size_t>(p.arity);
-      for (int32_t c = 0; c < p.arity; ++c) {
-        const float qa = x[c];
-        const float qb = y[c];
-        if (qa == 0.0f && qb == 0.0f) continue;
-        // What `a` would hold if the pair were uniform, minus what it holds now.
-        const float gap = (qa + qb) * share_a - qa;
-        if (gap > 0.0f) {
-          float m = gap * p.mix_share;
-          if (m > qb) m = qb;
-          if (!(m > 0.0f)) continue;
-          y[c] -= m;
-          x[c] += m;
-        } else if (gap < 0.0f) {
-          float m = -gap * p.mix_share;
-          if (m > qa) m = qa;
-          if (!(m > 0.0f)) continue;
-          x[c] -= m;
-          y[c] += m;
-        }
+    PayloadMixPairOver(payload_props_, a, b, mass_a, mass_b);
+  }
+
+  // ---------------------------------------------------------- odour: gas payload
+  //
+  // The gas twin of the block above (`ext::kTransportFollowsGasMass`). The same three movers over a second list, with
+  // the difference the enum value states: NOT CONSERVED. There is no release, no consume and no
+  // record; gas that leaves the grid leaves its share behind on a cell `StepPayloadMixing` then
+  // scrubs, and `GasPayloadDrop` is the one primitive with no destination.
+  //
+  // THE SAME ZERO-COST GATE, and for odour it has to be a real one: `GasPayloadActive()` is
+  // false until something writes the property, and -- unlike the liquid gate -- goes false
+  // again once decay has emptied it (`RecountGasPayload`), because a decaying field reaching
+  // zero is the normal end of its life rather than an accident.
+  const std::vector<PayloadProperty>& GasPayloadProperties() const { return gas_payload_props_; }
+
+  bool GasPayloadActive() const {
+    for (const PayloadProperty& p : gas_payload_props_) {
+      if (ext_cells_.At(p.idx)->maybe_nonzero) return true;
+    }
+    return false;
+  }
+
+  void GasPayloadMove(size_t src, size_t dst, float fraction) {
+    if (!GasPayloadActive() || src == dst || !(fraction > 0.0f)) return;
+    PayloadMoveOver(gas_payload_props_, src, dst, fraction);
+  }
+
+  // The stir's payload step: the payload rides the gas, so it
+  // is exchanged by the same share the gas is.
+  void GasPayloadExchange(size_t a, size_t b, float share) {
+    if (!GasPayloadActive() || a == b || !(share > 0.0f)) return;
+    PayloadExchangeOver(gas_payload_props_, a, b, share);
+  }
+
+  void GasPayloadSwap(size_t a, size_t b) {
+    if (!GasPayloadActive()) return;
+    PayloadSwapOver(gas_payload_props_, a, b);
+  }
+
+  // The cell's gas is gone and its share goes with it. See the block comment. A CONSERVED
+  // property (smoke) is the exception: its amount falls out into its settle target on this
+  // cell, or stays where it is with none -- see `GasPayloadFallOut`.
+  void GasPayloadDrop(size_t cell) {
+    if (!GasPayloadActive()) return;
+    for (const PayloadProperty& p : gas_payload_props_) {
+      float* x = p.data + cell * static_cast<size_t>(p.arity);
+      if (p.conserved) {
+        GasPayloadFallOut(p, cell);
+        continue;
       }
+      for (int32_t c = 0; c < p.arity; ++c) x[c] = 0.0f;
+    }
+  }
+
+  // Smoke. Every component of a conserved property's amount on `cell` moves whole into the
+  // same component of its settle target on the same cell. A no-op with no target, which is the
+  // conserved answer too: the amount stays until gas returns to carry it. Exact -- the whole
+  // value moves, so no rounding residue is left on either side beyond the target's own sum.
+  static void GasPayloadFallOut(const PayloadProperty& p, size_t cell) {
+    if (p.settle_data == nullptr) return;
+    const size_t base = cell * static_cast<size_t>(p.arity);
+    for (int32_t c = 0; c < p.arity; ++c) {
+      float& x = p.data[base + static_cast<size_t>(c)];
+      if (x == 0.0f) continue;
+      p.settle_data[base + static_cast<size_t>(c)] += x;
+      x = 0.0f;
+    }
+  }
+
+  // Once a frame, beside `RefreshDiseaseSlotsUsed`. Only a property that decays is recounted:
+  // one that does not can only reach zero by leaving the grid, which is not its normal end.
+  //
+  // A conserved property that settles is driven to zero the same way and recounted for the same
+  // reason. Its target's latch is raised here too, conservatively, whenever the source might hold
+  // anything: the kernels that feed a target write through a hoisted pointer and so never touch
+  // the latch, and a target is static, so nothing in the physics reads that latch -- this keeps it
+  // honest for `LoadBytes`-style readers without a store in the substep.
+  void RecountGasPayload() {
+    for (const PayloadProperty& p : gas_payload_props_) {
+      bool drains = false;
+      for (int32_t c = 0; c < p.arity; ++c) {
+        drains = drains || p.decay_half_life[c] > 0.0f ||
+                 (p.conserved && p.settle_data != nullptr && p.settle_half_life[c] > 0.0f);
+      }
+      const ext::CellPropertyRegistry::Property* q = ext_cells_.At(p.idx);
+      if (p.conserved && p.settle_data != nullptr && q != nullptr && q->maybe_nonzero) {
+        ext_cells_.NoteNonzero(q->settle_target);
+      }
+      if (drains) ext_cells_.RecountNonzero(p.idx);
     }
   }
 
@@ -1790,7 +2138,69 @@ class World {
   std::vector<ext::LiquidPayloadReleased>& PayloadReleased() { return payload_released_; }
   std::vector<ext::LiquidPayloadConsumed>& PayloadConsumed() { return payload_consumed_; }
 
+  // ------------------------------ the germs a consumer took that ConsumedMassInfo cannot name
+  //
+  // The same Begin/accumulate/End shape as the payload trio above, and for the same reason:
+  // `RemoveMassFromCell` runs once per CELL and knows nothing about which consumer sent it,
+  // while the report is one record per CONSUMER. `ext::ExtraDiseaseConsumed` in the ABI header
+  // says why a struct vanilla owns could not simply be widened instead.
+  //
+  // Indexed by disease index, which is a uint8, so the capture is 256 counters and the fill is
+  // a kilobyte -- paid only when the policy is on AND some cell has actually overflowed into a
+  // second slot, which is the same monotone latch every other slot-aware path gates on.
+  void ExtraDiseaseBeginConsume() {
+    if (!multi_disease_ || !slots_maybe_used_) return;
+    if (extra_disease_capture_.size() != 256) {
+      extra_disease_capture_.assign(256, 0);
+      return;
+    }
+    std::fill(extra_disease_capture_.begin(), extra_disease_capture_.end(), 0);
+  }
+  void NoteExtraDiseaseConsumed(uint8_t idx, int32_t count) {
+    if (idx == 0xFF || count <= 0) return;
+    if (extra_disease_capture_.size() != 256) extra_disease_capture_.assign(256, 0);
+    extra_disease_capture_[idx] += count;
+  }
+  // `id < 0` is a consumer nobody will hear back from, exactly as it is for the payload: the
+  // germs are gone and there is no route to report them on, so the capture is dropped. Unlike
+  // the payload there is no release record to fall back to -- germs a consumer destroyed are
+  // not germs that went back into a cell, and inventing a cell to put them in would be worse
+  // than the silence.
+  void ExtraDiseaseEndConsume(int32_t kind, int32_t id) {
+    if (!multi_disease_ || extra_disease_capture_.size() != 256) return;
+    for (int i = 0; i < 256; ++i) {
+      const int32_t n = extra_disease_capture_[i];
+      if (n <= 0) continue;
+      extra_disease_capture_[i] = 0;
+      if (id < 0) continue;
+      ext::ExtraDiseaseConsumed r{};
+      r.kind = kind;
+      r.id = id;
+      r.diseaseIdx = i;
+      r.count = n;
+      extra_disease_consumed_.push_back(r);
+    }
+  }
+  // A hand-off: germs past the dominant disease that left the grid with a record
+  // carrying one disease -- ore or a falling liquid. One row per disease, written at once:
+  // unlike a consumer there is no Begin/End bracket, because the record IS the event.
+  void NoteExtraDiseaseHandedOff(int32_t kind, int32_t game_cell, uint8_t idx, int32_t count) {
+    if (!multi_disease_ || idx == 0xFF || count <= 0 || game_cell < 0) return;
+    ext::ExtraDiseaseConsumed r{};
+    r.kind = kind;
+    r.id = game_cell;
+    r.diseaseIdx = idx;
+    r.count = count;
+    extra_disease_consumed_.push_back(r);
+  }
+  std::vector<ext::ExtraDiseaseConsumed>& ExtraDiseaseConsumedRecords() {
+    return extra_disease_consumed_;
+  }
+
   int32_t DissolvedMassProperty() const { return dissolved_mass_prop_; }
+  int32_t OdourProperty() const { return odour_prop_; }
+  int32_t ParticulateProperty() const { return particulate_prop_; }
+  int32_t DepositProperty() const { return deposit_prop_; }
   float* DissolvedMassData() { return dissolved_mass_data_; }
   // The read-only half, for the liquid property texture. `FillPropertyTextures` is handed a
   // `const World&` on purpose -- it is a renderer and must not be able to move a gram -- so it
@@ -2240,6 +2650,17 @@ class World {
     // walks. Signed like `cell_modified` (the grid's view); mixture-layer gas charges only the
     // liquid's heat, since its `m c T` was never in field 0.
     double dissolved_surface = 0;
+    // kModifyMixtureCellEnergy (ONIZ) payments the addressed cell could not take, split by reason:
+    // `oniz_unlanded_mass` the cell held no more than CellEnergyMinMassKg or no heat capacity,
+    // `oniz_unlanded_clamp` the part the [CellEnergyMinTemperature, MaxTemperature] clamp cut off.
+    // Diagnostic: neither is in the conserved sum, because neither is deleted any more. What
+    // could not land is handed to gas neighbours (`oniz_handed`, landed there and also booked as
+    // cell_energy_msg) and whatever is still left is held in the cell's CellEnergyCarry
+    // (`oniz_carried`, a stock in field 40 until a later payment lands it).
+    double oniz_unlanded_mass = 0;
+    double oniz_unlanded_clamp = 0;
+    double oniz_handed = 0;
+    double oniz_carried = 0;
     // `MassConsumption` and the native element consumers (emitters.h's RemoveMassFromCell):
     // matter, and the heat in it, taken out of a grid cell and handed to a building. A real
     // boundary crossing with a receiver on the other side, not a deletion -- the callback
@@ -2452,10 +2873,16 @@ class World {
   void NoteCellEnergyRefused(double kilojoules) const {
     energy_ledger_.cell_energy_refused += kilojoules;
   }
+  void NoteOnizUnlanded(double mass_kj, double clamp_kj) const {
+    energy_ledger_.oniz_unlanded_mass += mass_kj;
+    energy_ledger_.oniz_unlanded_clamp += clamp_kj;
+  }
+  void NoteOnizHanded(double kilojoules) const { energy_ledger_.oniz_handed += kilojoules; }
+  void NoteOnizCarried(double kilojoules) const { energy_ledger_.oniz_carried += kilojoules; }
   // The per-cell remainder behind the `CellEnergyCarry` tunable (tunables.def). Allocated on the
   // first carrying payment rather than with the world, so a world that never turns the row on
-  // holds nothing. Not saved: what a save drops is at most one float temperature step's worth
-  // of energy per cell that received a payment.
+  // holds nothing. Saved (saveblob.h, kSaveVersionCellEnergyCarry): since the
+  // ONIZ hand-off it can hold a whole refused payment, not just a rounding step.
   double* CellEnergyCarry(size_t cell) {
     if (cell_energy_carry_.size() != PaddedCount()) cell_energy_carry_.assign(PaddedCount(), 0.0);
     return &cell_energy_carry_[cell];
@@ -2886,6 +3313,8 @@ class World {
     return gas_mass_data_[p * oni_sim::gas::kMaxSpeciesPerCell + static_cast<size_t>(slot)];
   }
   uint8_t GasOccupiedMask(size_t p) const { return gas_occupied_mask_data_[p]; }
+  // False only before the first `Allocate`, which is the one moment the slot arrays do not exist.
+  bool HasGasMixtureStorage() const { return gas_occupied_mask_data_ != nullptr; }
   uint8_t GasDirty(size_t p) const { return gas_dirty_[p]; }
   uint8_t GasSleeping(size_t p) const { return gas_sleeping_[p]; }
   // The whole array, one byte per PADDED cell, for SIM_DebugGasSleeping. Read-only and with
@@ -3113,7 +3542,8 @@ class World {
     *radiation = rad;
   }
 
-  SaveBlob ToBlob(int32_t x, int32_t y, const ElementTable& table) const {
+  SaveBlob ToBlob(int32_t x, int32_t y, const ElementTable& table,
+                  const DiseaseTable& diseases) const {
     SaveBlob b;
     b.width = width_;
     b.height = height_;
@@ -3181,15 +3611,38 @@ class World {
       b.version = kSaveVersionExtensions;
       for (const SaveExtProperty& o : ext_orphans_) b.ext.push_back(o);
     }
+    // The extra disease slots (saveblob.h, kSaveVersionDiseaseSlots).
+    CollectDiseaseSlots(diseases, &b.disease_slots);
+    // The ONIZ carry (saveblob.h, kSaveVersionCellEnergyCarry): every cell holding one, in cell
+    // order. The array is allocated only once a payment first carried, so an empty one is the
+    // usual case and costs nothing.
+    b.cell_energy_carry.clear();
+    for (size_t p = 0; p < cell_energy_carry_.size(); ++p) {
+      const double kj = cell_energy_carry_[p];
+      if (kj != 0.0 && std::isfinite(kj)) {
+        b.cell_energy_carry.push_back({static_cast<int32_t>(p), kj});
+      }
+    }
     // Whenever the section is written, so is the table its element indices mean something
     // against (saveblob.h, kSaveVersionElementPalette). A world with nothing to say never gets
-    // here and still writes Klei's v15.
-    if (!b.ext.empty() && table.Count() > 0) {
+    // here and still writes Klei's v15. v20 is a cumulative claim on the palette too, so a
+    // world whose only news is its disease slots writes one as well -- and with no element
+    // table there is no palette to write, which makes v20 impossible and the slots are left
+    // out rather than claimed under a version that cannot hold them.
+    // The carry is a cumulative claim on all of that too: a v21 blob carries the palette and
+    // the (possibly empty) disease-slot list, so with no element table it is left out as well.
+    if ((!b.ext.empty() || !b.disease_slots.empty() || !b.cell_energy_carry.empty()) &&
+        table.Count() > 0) {
       b.version = kSaveVersionElementPalette;
       b.element_palette.resize(static_cast<size_t>(table.Count()));
       for (int32_t i = 0; i < table.Count(); ++i) {
         b.element_palette[static_cast<size_t>(i)] = table.At(static_cast<uint16_t>(i)).id;
       }
+      if (!b.disease_slots.empty()) b.version = kSaveVersionDiseaseSlots;
+      if (!b.cell_energy_carry.empty()) b.version = kSaveVersionCellEnergyCarry;
+    } else {
+      b.disease_slots.clear();
+      b.cell_energy_carry.clear();
     }
     return b;
   }
@@ -3248,6 +3701,22 @@ class World {
       if (disease_[i].diseaseHash != 0) {
         disease_idx_[i] = diseases.IndexOfHash(disease_[i].diseaseHash);
       }
+    }
+    // The extra disease slots. Held, not written: see PendingDiseaseSlots. The blob's cell index IS this
+    // world's, because `Allocate` above sized the grid to the blob.
+    for (const SaveDiseaseSlot& e : b.disease_slots) {
+      pending_disease_slots_.push_back({e, b.disease[static_cast<size_t>(e.cell)].diseaseHash});
+    }
+    // The ONIZ carry (kSaveVersionCellEnergyCarry). `Allocate` above cleared every carry and the
+    // held stock; a blob below v21 leaves them so.
+    // The stock goes back to the sum, so ledger field 40 reads what was saved.
+    if (!b.cell_energy_carry.empty()) {
+      double held = 0.0;
+      for (const SaveCellEnergyCarry& e : b.cell_energy_carry) {
+        *CellEnergyCarry(static_cast<size_t>(e.cell)) = e.kj;
+        held += e.kj;
+      }
+      NoteCellEnergyCarry(held);
     }
     // Insulation, strength and properties are deliberately absent from the blob; the
     // game re-applies them as buildings load. Leaving them zeroed matches Klei.
@@ -3506,6 +3975,16 @@ class World {
         if (disease_[gi].diseaseHash != 0) {
           disease_idx_[gi] = diseases.IndexOfHash(disease_[gi].diseaseHash);
         }
+        // Slot 0 was just replaced wholesale, so the slots behind it go too: a cell keeping
+        // the previous world's second disease under this blob's first is the class-2 defect
+        // of disease.h's audit. Written here rather than through `ClearExtraDiseaseSlots`
+        // because that lives in disease.h, which includes this file.
+        if (multi_disease_ && slots_maybe_used_) {
+          for (int s = 1; s <= kExtraDiseaseSlots; ++s) {
+            if (DiseaseSlot(gi, s).idx == 0xFF) break;
+            MutableDiseaseSlot(gi, s) = DiseaseSlotEntry{};
+          }
+        }
         // This project's own save-format extensions, written into the sub-rectangle the same
         // way everything above is. This block used to be absent, with a comment saying a blob
         // reaching this path is always the legacy vanilla shape (kSaveVersion, 15) because only
@@ -3580,6 +4059,51 @@ class World {
         RemapSpecies(gi, remap);
         KeepMixtureTemperature(gi, b.cells[li], table);
       }
+    }
+    // The extra disease slots, placed the way every cell above was. A slot still pending from an
+    // earlier blob in a cell this one just overwrote belongs to a cell that no longer exists,
+    // so it goes first -- the slot-0 check at install would catch most of those, but not a
+    // cell that happens to hold the same disease again.
+    const auto in_this_blob = [&](size_t gi) {
+      const int32_t gx = static_cast<int32_t>(gi % static_cast<size_t>(width_));
+      const int32_t gy = static_cast<int32_t>(gi / static_cast<size_t>(width_));
+      return gx >= b.x && gx < b.x + b.width && gy >= b.y && gy < b.y + b.height;
+    };
+    pending_disease_slots_.erase(
+        std::remove_if(pending_disease_slots_.begin(), pending_disease_slots_.end(),
+                       [&](const PendingDiseaseSlot& e) {
+                         return in_this_blob(static_cast<size_t>(e.entry.cell));
+                       }),
+        pending_disease_slots_.end());
+    for (const SaveDiseaseSlot& e : b.disease_slots) {
+      const size_t li = static_cast<size_t>(e.cell);
+      const int32_t gx = b.x + static_cast<int32_t>(li % static_cast<size_t>(b.width));
+      const int32_t gy = b.y + static_cast<int32_t>(li / static_cast<size_t>(b.width));
+      if (gx < 0 || gx >= width_ || gy < 0 || gy >= height_) continue;
+      PendingDiseaseSlot pd{e, b.disease[li].diseaseHash};
+      pd.entry.cell = gy * width_ + gx;
+      pending_disease_slots_.push_back(pd);
+    }
+    // The ONIZ carry (kSaveVersionCellEnergyCarry), placed the same way. A carry this world still
+    // holds in a cell the blob just overwrote belonged to the old cell, so it leaves the stock
+    // first; then the blob's carries land at their cluster cells.
+    if (!cell_energy_carry_.empty()) {
+      double dropped = 0.0;
+      for (size_t gi = 0; gi < cell_energy_carry_.size(); ++gi) {
+        if (cell_energy_carry_[gi] != 0.0 && in_this_blob(gi)) {
+          dropped += cell_energy_carry_[gi];
+          cell_energy_carry_[gi] = 0.0;
+        }
+      }
+      NoteCellEnergyCarry(-dropped);
+    }
+    for (const SaveCellEnergyCarry& e : b.cell_energy_carry) {
+      const size_t li = static_cast<size_t>(e.cell);
+      const int32_t gx = b.x + static_cast<int32_t>(li % static_cast<size_t>(b.width));
+      const int32_t gy = b.y + static_cast<int32_t>(li / static_cast<size_t>(b.width));
+      if (gx < 0 || gx >= width_ || gy < 0 || gy >= height_) continue;
+      *CellEnergyCarry(static_cast<size_t>(gy * width_ + gx)) = e.kj;
+      NoteCellEnergyCarry(e.kj);
     }
     backwall_dirty_all_ = true;
     return true;
@@ -3661,6 +4185,159 @@ class World {
       if (v != 0xFF) return true;
     }
     return false;
+  }
+
+  // ------------------------------------------------- ext::kSetMultiDiseasePolicy
+  //
+  // The policy itself lives on the Sim, not here, for `kSetBlockedGasAddPolicy`'s reason: it
+  // is a session setting that an Allocate or a Load must not reset, and it is not saved. What
+  // lives here is the STORAGE it needs, and the flag that says whether that storage exists --
+  // which is why `SetMultiDisease` is called again at the top of every frame rather than once
+  // when the message arrives. A world that was reallocated or loaded in between comes back
+  // with its slots that way, and the call is a bool compare when nothing changed.
+  bool MultiDisease() const { return multi_disease_; }
+
+  // How many slots a cell has: `kDiseaseSlots` under the policy, 1 without it. Every kernel
+  // loops to this, so the vanilla path is a loop of one trip that the compiler unrolls away.
+  int DiseaseSlotCount() const { return multi_disease_ ? ext::kDiseaseSlots : 1; }
+
+  // Turning it ON allocates the extra slots, empty. Turning it OFF frees them, and the germs
+  // in them are DESTROYED rather than merged down into slot 0 -- deliberately, because the
+  // alternative is a policy change that silently multiplies a cell's germ count, and because
+  // this is a session switch a mod sends once at startup rather than a gameplay lever. A cell
+  // keeps its dominant disease, which is the one every vanilla reader was already seeing.
+  void SetMultiDisease(bool on) {
+    if (on == multi_disease_) return;
+    multi_disease_ = on;
+    slots_maybe_used_ = false;
+    slot_epoch_ = NextSlotEpoch();
+    if (on) {
+      disease_slots_.assign(PaddedCount() * static_cast<size_t>(kExtraDiseaseSlots),
+                            DiseaseSlotEntry{});
+    } else {
+      disease_slots_.clear();
+      disease_slots_.shrink_to_fit();
+      DiseaseSweepStartSlots().clear();
+      GasDiseaseSweepStartSlots().clear();
+    }
+  }
+
+  // Slot `s` of cell `p`, for s >= 1. Slot 0 is the four legacy arrays and has no accessor
+  // here on purpose: a caller that wants "slot s for any s" goes through disease.h's
+  // `SlotIdx`/`SlotCount` helpers, which dispatch, so that nothing can read slot 0 out of an
+  // array that does not hold it.
+  const DiseaseSlotEntry& DiseaseSlot(size_t p, int s) const {
+    return disease_slots_[p * static_cast<size_t>(kExtraDiseaseSlots) +
+                          static_cast<size_t>(s - 1)];
+  }
+  // THE SOLE WRITE FUNNEL, and the latch below rides on that being true. `disease_slots_` is
+  // private, every write to a slot past the first goes through `disease.h`'s `WriteSlot` or
+  // `ClearSlot`, and both reach the array through here. The whole-vector mutable accessor that
+  // used to sit beside `DiseaseSlots()` had no callers anywhere in the tree and was removed
+  // with this change: it was a hole in the funnel that nothing needed.
+  DiseaseSlotEntry& MutableDiseaseSlot(size_t p, int s) {
+    slots_maybe_used_ = true;
+    return disease_slots_[p * static_cast<size_t>(kExtraDiseaseSlots) +
+                          static_cast<size_t>(s - 1)];
+  }
+  const std::vector<DiseaseSlotEntry>& DiseaseSlots() const { return disease_slots_; }
+
+  // ----------------------------------------------------------------- the empty-slot gate
+  //
+  // WHY A LATCH AND NOT A COUNT. `RefreshDiseaseActive` above argues the case against a flag
+  // maintained by hand at every writer, and it is right: such a flag goes stale at the one
+  // writer nobody thought of. This is the shape that argument does not reach, because it is
+  // MONOTONE -- every hand that touches a slot sets it, and only an exact recount ever clears
+  // it. A writer nobody thought of still sets it (it cannot get a slot without going through
+  // the funnel above), so the failure mode of a missed site is "the snapshot is taken when it
+  // need not have been", which is what this code did unconditionally before the gate existed.
+  // It cannot produce a snapshot that disagrees with the grid.
+  //
+  // WHAT IT BUYS. Measured: the slot snapshot copies `kExtraDiseaseSlots` entries
+  // for every padded cell whether or not one holds anything -- 8.37 MB a substep on a
+  // 256x384 world -- and on every arm of that measurement not one cell held a second disease.
+  // A cell only reaches slot 1 by OVERFLOWING, which the slot count is chosen to make rare, so the common
+  // case is a copy of nothing.
+  bool DiseaseSlotsMaybeUsed() const { return slots_maybe_used_; }
+
+  // Which grid the slots belong to, for the snapshots. See `SlotSnapshotEpoch`.
+  uint64_t SlotEpoch() const { return slot_epoch_; }
+
+  // The exact answer, which is what earns the right to clear the latch.
+  bool AnyExtraSlotUsed() const {
+    for (const DiseaseSlotEntry& e : disease_slots_) {
+      if (e.idx != 0xFF) return true;
+    }
+    return false;
+  }
+
+  // Recounted once a frame beside `RefreshDiseaseActive`, and ONLY when the latch is set --
+  // so a world that has never overflowed pays one bool test, and a world that has stops
+  // paying once its overflow clears. The snapshot is emptied on the same edge: after this
+  // returns false the gate below skips the copy, so a stale snapshot left over from when the
+  // latch was set would be read as live slots that no longer exist.
+  void RefreshDiseaseSlotsUsed() {
+    if (!slots_maybe_used_) return;
+    if (AnyExtraSlotUsed()) return;
+    slots_maybe_used_ = false;
+    std::vector<DiseaseSlotEntry>& snap = DiseaseSweepStartSlots();
+    if (!snap.empty()) snap.assign(snap.size(), DiseaseSlotEntry{});
+    std::vector<DiseaseSlotEntry>& gsnap = GasDiseaseSweepStartSlots();
+    if (!gsnap.empty()) gsnap.assign(gsnap.size(), DiseaseSlotEntry{});
+  }
+
+  // ----------------------------------------------------- saved extra disease slots
+  //
+  // WHY A LOAD HOLDS THEM RATHER THAN WRITING THEM. The policy lives on the Sim, not here,
+  // and reaches the world at the top of a frame (`SetMultiDisease`). A load can arrive before
+  // the policy message does -- a mod sends it once, queued, and the game loads when it
+  // likes -- so at load time the world may have no slots to write into. The entries wait
+  // here, and `InstallPendingDiseaseSlots` (disease.h) settles them at the top of the next
+  // frame that runs physics, after the policy and before any kernel: into the slots if the
+  // policy is on, dropped and counted if it is off. Either way that frame empties the list,
+  // because an entry held past the first kernel describes a world that has since moved.
+  //
+  // A save taken while entries are still waiting writes THEM, so a save and load with no
+  // frame in between loses nothing.
+  const std::vector<PendingDiseaseSlot>& PendingDiseaseSlots() const {
+    return pending_disease_slots_;
+  }
+  std::vector<PendingDiseaseSlot> TakePendingDiseaseSlots() {
+    std::vector<PendingDiseaseSlot> out;
+    out.swap(pending_disease_slots_);
+    return out;
+  }
+  // What the last install did: entries now in slots, and entries dropped, with why summed.
+  void SetDiseaseSlotInstallResult(int32_t restored, int32_t dropped) {
+    installed_disease_slots_ = restored;
+    dropped_disease_slots_ = dropped;
+  }
+  int32_t InstalledDiseaseSlots() const { return installed_disease_slots_; }
+  int32_t DroppedDiseaseSlots() const { return dropped_disease_slots_; }
+
+  // Every occupied extra slot, in (cell, slot) order, keyed by disease hash. The pending
+  // entries instead when there are any, for the reason above -- a world with pending entries
+  // has had no frame since its load, so its own slots are empty or the previous grid's.
+  void CollectDiseaseSlots(const DiseaseTable& diseases, std::vector<SaveDiseaseSlot>* out) const {
+    out->clear();
+    if (!pending_disease_slots_.empty()) {
+      for (const PendingDiseaseSlot& e : pending_disease_slots_) out->push_back(e.entry);
+      std::sort(out->begin(), out->end(), [](const SaveDiseaseSlot& a, const SaveDiseaseSlot& b) {
+        return a.cell != b.cell ? a.cell < b.cell : a.slot < b.slot;
+      });
+      return;
+    }
+    if (!multi_disease_ || !slots_maybe_used_) return;
+    for (size_t p = 0, n = PaddedCount(); p < n; ++p) {
+      for (int s = 1; s <= kExtraDiseaseSlots; ++s) {
+        const DiseaseSlotEntry& e = DiseaseSlot(p, s);
+        if (e.idx == 0xFF) break;
+        const int32_t hash = diseases.HashOf(e.idx);
+        if (hash == 0 || e.count <= 0 || !std::isfinite(e.accum)) continue;
+        out->push_back({static_cast<int32_t>(p), static_cast<uint8_t>(s), e.infest, hash,
+                        e.count, e.accum});
+      }
+    }
   }
 
  private:
@@ -3787,12 +4464,22 @@ class World {
   // Layer C. See the "liquid payload" block above.
   int32_t dissolved_mass_prop_ = -1;
   float* dissolved_mass_data_ = nullptr;
+  // Odour. See the "gas payload" block above.
+  int32_t odour_prop_ = -1;
+  // Smoke. See the constructor.
+  int32_t particulate_prop_ = -1;
+  int32_t deposit_prop_ = -1;
   DissolvedTint dissolved_tint_;
   Effervescence effervescence_;
   std::vector<PayloadProperty> payload_props_;
+  // Odour: the gas-carried properties. See `GasPayloadActive`.
+  std::vector<PayloadProperty> gas_payload_props_;
   std::vector<float> payload_capture_;
   std::vector<ext::LiquidPayloadReleased> payload_released_;
   std::vector<ext::LiquidPayloadConsumed> payload_consumed_;
+  // 256 counters, one per disease index, sized on first use. See `ExtraDiseaseBeginConsume`.
+  std::vector<int32_t> extra_disease_capture_;
+  std::vector<ext::ExtraDiseaseConsumed> extra_disease_consumed_;
   // Properties a loaded blob carried that no registration in THIS build
   // claims -- an uninstalled mod's data, held verbatim so the next save writes it back rather
   // than destroying it. Cleared by `Allocate`: a fresh world inherits nobody's orphans.
@@ -3811,6 +4498,18 @@ class World {
   std::vector<uint8_t> gas_dirty_;
   std::vector<uint8_t> gas_sleeping_;
   std::vector<uint8_t> disease_idx_;
+  // ext::kSetMultiDiseasePolicy. Empty unless the policy is on; see SetMultiDisease.
+  std::vector<DiseaseSlotEntry> disease_slots_;
+  bool multi_disease_ = false;
+  // Monotone: set by `MutableDiseaseSlot`, cleared only by `RefreshDiseaseSlotsUsed`'s
+  // exact recount. See the gate above.
+  bool slots_maybe_used_ = false;
+  // Renewed by `Allocate` and `SetMultiDisease`. See `SlotSnapshotEpoch`.
+  uint64_t slot_epoch_ = NextSlotEpoch();
+  // The extra disease slots. See PendingDiseaseSlots.
+  std::vector<PendingDiseaseSlot> pending_disease_slots_;
+  int32_t installed_disease_slots_ = 0;
+  int32_t dropped_disease_slots_ = 0;
   std::vector<float> disease_accum_;
   std::vector<uint8_t> disease_infest_;
   bool disease_active_ = false;
@@ -3917,6 +4616,51 @@ ONI_SNAPSHOT_NOINLINE inline void RefreshDiseaseSnapshot(std::vector<DiseaseEntr
   if (SnapshotNeedsWholeGrid(snap.size(), n, ri)) {
     snap.resize(n);
     gather(0, n);
+    return;
+  }
+  ForEachSnapshotRow(pw, SnapshotReadRect(pw, ph, rx0, ry0, rx1, ry1), gather);
+}
+
+// The same copy for slots 1..kDiseaseSlots-1, taken at the same instant. It exists only when
+// the policy is on -- `w.MultiDisease()` false leaves `snap` empty and costs one branch -- and
+// that is the whole reason the cost of eight slots is paid by the worlds that asked for them.
+//
+// `kExtraDiseaseSlots` entries per cell, copied wholesale rather than gathered, because unlike
+// slot 0 these already live in one interleaved array in exactly this layout.
+ONI_SNAPSHOT_NOINLINE inline void RefreshDiseaseSlotSnapshot(std::vector<DiseaseSlotEntry>& snap,
+                                       const World& w, size_t ri, int32_t pw, int32_t ph,
+                                       int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1) {
+  if (!w.MultiDisease()) {
+    snap.clear();
+    return;
+  }
+  // THE EMPTY-SLOT GATE. The latch being clear means no hand has taken a mutable slot since
+  // the last exact recount, so every extra slot in the grid is empty and the all-empty
+  // snapshot the sizing below leaves is already the right answer. Sized, not skipped: the
+  // pair sweep refuses to run at all on a snapshot whose length disagrees with the grid
+  // (`StepDiseaseDiffusion`), so returning an EMPTY vector here would switch the sweep off
+  // rather than make it cheap.
+  //
+  // Right size is not enough: a snapshot filled for another grid (an earlier `Allocate`, or a
+  // policy switch) can be the right size and still hold that grid's slots, so the epoch decides.
+  const size_t want = w.PaddedCount() * static_cast<size_t>(kExtraDiseaseSlots);
+  uint64_t& epoch = SlotSnapshotEpoch(snap);
+  const bool same_grid = epoch == w.SlotEpoch();
+  epoch = w.SlotEpoch();
+  if (!w.DiseaseSlotsMaybeUsed()) {
+    if (snap.size() != want || !same_grid) snap.assign(want, DiseaseSlotEntry{});
+    return;
+  }
+  const std::vector<DiseaseSlotEntry>& live = w.DiseaseSlots();
+  const size_t n = live.size();
+  constexpr size_t k = static_cast<size_t>(kExtraDiseaseSlots);
+  auto gather = [&](size_t b, size_t e) {
+    std::copy(live.begin() + static_cast<ptrdiff_t>(b * k),
+              live.begin() + static_cast<ptrdiff_t>(e * k),
+              snap.begin() + static_cast<ptrdiff_t>(b * k));
+  };
+  if (SnapshotNeedsWholeGrid(snap.size(), n, ri) || !same_grid) {
+    snap.assign(live.begin(), live.end());
     return;
   }
   ForEachSnapshotRow(pw, SnapshotReadRect(pw, ph, rx0, ry0, rx1, ry1), gather);

@@ -151,6 +151,523 @@ inline DiseaseMerge MergeDiseaseCounts(const DiseaseTable& table, uint8_t idx_a,
   return DiseaseMerge{idx_a, count_a, true};
 }
 
+// =======================================================================================
+// ext::kSetMultiDiseasePolicy -- a cell that holds more than one disease.
+// =======================================================================================
+//
+// EVERYTHING BELOW IS DEAD CODE WHEN THE POLICY IS OFF, and that is a structural claim rather
+// than a hope. The three kernels each keep their vanilla body exactly as it was and dispatch
+// to a separate multi-slot body at the top; no line of the vanilla path was refactored to be
+// shared, because a shared helper is a place where a rounding order can change and a
+// bit-exactness gate can only tell you afterwards. This shape is built for the gate: policy off must be bit-identical to Klei, and policy on with at most one disease
+// per cell must be bit-identical to policy off.
+//
+// THE SLOT MODEL. Slot 0 is the four arrays vanilla already has, and holds the DOMINANT
+// disease by `count * strength` -- the same ordering vanilla's own merge uses to decide a
+// fight. Slots 1..kDiseaseSlots-1 are `World::DiseaseSlot`. Two invariants hold after every
+// write, both maintained by `NormalizeDiseaseSlots`:
+//
+//   (a) COMPACTED, EMPTIES AT THE TAIL. Slot 0 empty implies every slot empty. The pair
+//       sweep's clean-pair skip is a single compare against slot 0 (`StepDiseaseDiffusion`),
+//       and it stays a single compare only because of this. Without it, the skip would become
+//       an eight-slot scan of every clean cell in the world -- which is very nearly all of
+//       them -- and the slot count would stop being free.
+//   (b) DOMINANT FIRST. Everything that reads `DiseaseIdx` -- the projection, the germ
+//       overlay, the save blob, `PrimaryElement` pickup -- reads slot 0 and must see the
+//       disease a player would call "the one in this tile".
+
+// Slot `s` of cell `c`, dispatching slot 0 to the legacy arrays. Written as four readers
+// rather than one struct view because slot 0's four fields live in four different arrays.
+inline uint8_t SlotIdx(const World& w, size_t c, int s) {
+  return s == 0 ? w.DiseaseIdx(c) : w.DiseaseSlot(c, s).idx;
+}
+inline int32_t SlotCount(const World& w, size_t c, int s) {
+  return s == 0 ? w.Disease()[c].count : w.DiseaseSlot(c, s).count;
+}
+inline uint8_t SlotInfest(const World& w, size_t c, int s) {
+  return s == 0 ? w.DiseaseInfest()[c] : w.DiseaseSlot(c, s).infest;
+}
+inline float SlotAccum(const World& w, size_t c, int s) {
+  return s == 0 ? w.DiseaseAccum()[c] : w.DiseaseSlot(c, s).accum;
+}
+
+// The claim a slot has on the cell: the same `count * strength` product `MergeDiseaseCounts`
+// prices a fight with. An empty slot claims nothing, and an index the table cannot resolve
+// claims nothing either -- which is what a world loaded before the disease table arrives
+// looks like, and is the same guard `MergeDiseaseCounts` carries.
+inline float SlotClaim(const DiseaseTable& table, const World& w, size_t c, int s) {
+  const uint8_t idx = SlotIdx(w, c, s);
+  if (idx == 0xFF) return 0.0f;
+  const DiseaseInfo* d = table.Get(idx);
+  if (d == nullptr) return 0.0f;
+  return static_cast<float>(SlotCount(w, c, s)) * d->strength;
+}
+
+inline void ClearSlot(World* w, size_t c, int s) {
+  if (s == 0) {
+    w->MutableDiseaseIdx(c) = 0xFF;
+    w->MutableDisease(c).count = 0;
+    w->MutableDisease(c).diseaseHash = 0;
+    w->MutableDiseaseInfest(c) = 0;
+    w->MutableDiseaseAccum(c) = 0.0f;
+    return;
+  }
+  w->MutableDiseaseSlot(c, s) = DiseaseSlotEntry{};
+}
+
+inline void WriteSlot(World* w, const DiseaseTable& table, size_t c, int s, uint8_t idx,
+                      int32_t count, uint8_t infest, float accum) {
+  if (s == 0) {
+    w->MutableDiseaseIdx(c) = idx;
+    w->MutableDisease(c).count = count;
+    w->MutableDisease(c).diseaseHash = idx == 0xFF ? 0 : table.HashOf(idx);
+    w->MutableDiseaseInfest(c) = infest;
+    w->MutableDiseaseAccum(c) = accum;
+    return;
+  }
+  DiseaseSlotEntry& e = w->MutableDiseaseSlot(c, s);
+  e.idx = idx;
+  e.count = count;
+  e.infest = infest;
+  e.accum = accum;
+}
+
+inline void CopySlot(World* w, const DiseaseTable& table, size_t c, int from, int to) {
+  if (from == to) return;
+  WriteSlot(w, table, c, to, SlotIdx(*w, c, from), SlotCount(*w, c, from),
+            SlotInfest(*w, c, from), SlotAccum(*w, c, from));
+}
+
+inline void SwapSlots(World* w, const DiseaseTable& table, size_t c, int a, int b) {
+  if (a == b) return;
+  const uint8_t ai = SlotIdx(*w, c, a);
+  const int32_t ac = SlotCount(*w, c, a);
+  const uint8_t an = SlotInfest(*w, c, a);
+  const float aa = SlotAccum(*w, c, a);
+  CopySlot(w, table, c, b, a);
+  WriteSlot(w, table, c, b, ai, ac, an, aa);
+}
+
+// ------------------------------------------------- the slot half of a whole-cell write
+//
+// AUDIT. Vanilla writes the four legacy arrays directly in a dozen places, and
+// under the policy each of those is a write to slot 0 that leaves slots 1..7 standing. The
+// audit sorted every one of them into two classes, and only the second is a defect:
+//
+//   CLASS 1, SELF-HEALING. The cell KEEPS its contents and one disease legitimately left it
+//   -- a pair transfer that drained slot 0 (`StepGasPressure`), a consumer that took the
+//   dominant disease (`ApplyConsumeDisease`), a count-only managed change
+//   (`ApplyDiseaseModification` naming no disease; one that names a disease takes the slot add,
+//   because Klei's handler relabels the cell rather than adding). Invariant (a) is broken for the rest of the substep and `StepDiseasePostProcess`'s ageing
+//   pass repairs it by promoting slot 1, which is the right answer: those germs are still in
+//   that cell. The cost is one substep in which `StepDiseaseDiffusion`'s clean-pair skip
+//   reads an empty slot 0 and skips a cell that is not clean. Left alone, deliberately.
+//
+//   CLASS 2, A DEFECT. The cell's contents are DESTROYED or MOVED and slot 0 is cleared as
+//   part of that -- `ClearCell`, the unstable-solid release, `SwapCells`, `ClearDisease`,
+//   `SetDisease`, a dig, the world-init border ring. Here the ageing pass promoting slot 1 is
+//   exactly wrong: it resurrects germs into a cell that was evaporated to vacuum, or leaves a
+//   disease behind in a cell whose gas has swapped away. These two helpers are what those
+//   sites call, and they are why this audit had to happen before the empty-slot fast path
+//   below: a fast path is a claim about the invariant, so the invariant had to be true first.
+//
+// Both are no-ops with the policy off -- `disease_slots_` is empty then, so the guard is
+// safety and not only bit-exactness -- and both are free until some cell has actually
+// claimed a slot, which is what the monotone latch reports.
+//
+// THE TRANSFER HALF IS BUILT, and this paragraph used to say it was not. All
+// three sites the audit registered -- the gas-pressure pair loop, `DoSublimation` and the germ
+// consumer -- now move every occupied slot's share and not just the dominant one, through
+// `TransferExtraDiseaseSlots` below. One thing about that piece is NOT a defect and is not
+// going away: `ConsumedMassInfo` is a VANILLA 20-byte struct with room for one `diseaseIdx`,
+// so the consumer can TAKE eight diseases but can only REPORT one through the array the game's
+// own managed code reads. The other seven ride out on `sim.extra_disease_consumed` instead,
+// which is an ext stream beside it rather than a change to a struct vanilla owns.
+inline void ClearExtraDiseaseSlots(World* w, size_t c) {
+  if (!w->MultiDisease() || !w->DiseaseSlotsMaybeUsed()) return;
+  for (int s = 1; s < ext::kDiseaseSlots; ++s) {
+    // Invariant (a) holds among slots 1..7 whatever slot 0 is doing -- every write past the
+    // first goes through `WriteSlot`/`ClearSlot` under `NormalizeDiseaseSlots` -- so the
+    // first empty one ends the occupied prefix.
+    if (w->DiseaseSlot(c, s).idx == 0xFF) break;
+    w->MutableDiseaseSlot(c, s) = DiseaseSlotEntry{};
+  }
+}
+
+// The germs go where the matter goes. `SwapCells` exchanges slot 0 field by field because
+// slot 0's four fields live in four different arrays; slots 1..7 are one struct and swap as
+// one. The loop ends at the first index empty on BOTH sides, since either side's occupied
+// prefix can be the longer.
+inline void SwapExtraDiseaseSlots(World* w, size_t a, size_t b) {
+  if (!w->MultiDisease() || !w->DiseaseSlotsMaybeUsed()) return;
+  for (int s = 1; s < ext::kDiseaseSlots; ++s) {
+    if (w->DiseaseSlot(a, s).idx == 0xFF && w->DiseaseSlot(b, s).idx == 0xFF) break;
+    const DiseaseSlotEntry t = w->DiseaseSlot(a, s);
+    w->MutableDiseaseSlot(a, s) = w->DiseaseSlot(b, s);
+    w->MutableDiseaseSlot(b, s) = t;
+  }
+}
+
+// Invariant (a) among slots 1..7 ONLY, leaving slot 0 exactly as it found it.
+//
+// `NormalizeDiseaseSlots` is the general repair and this is not a cheaper version of it: it
+// deliberately does LESS. A transfer that drains one of a cell's extra slots leaves a hole in
+// the middle of the occupied prefix, and every other reader of those slots -- this file's own
+// `ClearExtraDiseaseSlots` and `SwapExtraDiseaseSlots`, `GrowCellMulti`, `AgeCellMulti` --
+// stops at the first empty one, so the hole has to be closed before the substep continues.
+// Calling the general repair instead would also PROMOTE a survivor into slot 0, and doing that
+// inside `UpdatePressure`'s pair loop would defeat the gate that limits one source to one real
+// transfer per substep: the second and third directional hits read a live slot-0 index of
+// 0xFF and no-op, and a promotion puts a fresh valid index back under them, to be moved again
+// at an amount priced for a different disease. So slot 0 is left broken here when it breaks,
+// which is the CLASS 1 state the audit above describes, and the ageing pass repairs it.
+inline void CompactExtraDiseaseSlots(World* w, size_t c) {
+  int write = 1;
+  for (int s = 1; s < ext::kDiseaseSlots; ++s) {
+    if (w->DiseaseSlot(c, s).idx == 0xFF) continue;
+    if (write != s) {
+      w->MutableDiseaseSlot(c, write) = w->DiseaseSlot(c, s);
+      w->MutableDiseaseSlot(c, s) = DiseaseSlotEntry{};
+    }
+    ++write;
+  }
+}
+
+// ------------------------------------- the extras' half of a raw whole-cell disease write
+//
+// `DoSublimation`'s delivery (physics.h) does not MERGE a disease into the cell
+// it fills -- it overwrites the cell's index and count outright, because the cell it is
+// filling was vacuum or has just had its gas shoved into a neighbour. These two helpers are
+// the slot-aware half of that, and they are deliberately not `TransferExtraDiseaseSlots`
+// above: there is no snapshot at that site (slot 0 is read live there too) and there is no
+// merge to resolve, so there is no `DiseaseTable` to consult and none is threaded in.
+//
+// `dst` KEEPS NOTHING. Clearing first is not tidiness, it is the class-2 fix this site needed
+// in its own right: overwriting slot 0 while slots 1..7 stand leaves the cell's old dominant
+// disease destroyed and its minor ones alive, which breaks invariant (b) and hands the ageing
+// pass a cell whose "dominant" disease is one the player never saw. The first audit
+// filed this site under CLASS 1 on the strength of its TRANSFER being incomplete and missed
+// that its WRITE was a class-2 defect as well.
+inline void CopyExtraDiseaseSlotsScaled(World* w, size_t src, size_t dst, float fraction) {
+  if (!w->MultiDisease() || !w->DiseaseSlotsMaybeUsed()) return;
+  int write = 1;
+  for (int s = 1; s < ext::kDiseaseSlots; ++s) {
+    const DiseaseSlotEntry e = w->DiseaseSlot(src, s);
+    if (e.idx == 0xFF) break;
+    const int32_t amount = static_cast<int32_t>(fraction * static_cast<float>(e.count));
+    // Truncated, and a slot whose share rounds to nothing simply does not arrive -- the same
+    // rule `disease_share` applies to slot 0 one line above the call site.
+    if (amount <= 0) continue;
+    DiseaseSlotEntry& d = w->MutableDiseaseSlot(dst, write);
+    d = e;
+    d.count = amount;
+    ++write;
+  }
+  for (int s = write; s < ext::kDiseaseSlots; ++s) {
+    if (w->DiseaseSlot(dst, s).idx == 0xFF) break;
+    w->MutableDiseaseSlot(dst, s) = DiseaseSlotEntry{};
+  }
+}
+
+// `fraction` of each of `src`'s extra slots stops existing, the twin of vanilla's
+// `MutableDisease(n).count -= disease_share` on slot 0.
+//
+// It is called on BOTH of `DoSublimation`'s exits, including the one where the germs are
+// never delivered anywhere, because that is what slot 0 does there: the solid pays its share
+// whether or not the free cell takes it (the merge path's disease rule lives inside
+// Klei's merge and is not modelled), and germs that behave better than the dominant disease
+// purely for sitting in slot 3 would be a policy-on divergence in the one place nobody would
+// think to look for one.
+inline void DrainExtraDiseaseSlots(World* w, size_t src, float fraction) {
+  if (!w->MultiDisease() || !w->DiseaseSlotsMaybeUsed()) return;
+  bool drained = false;
+  for (int s = 1; s < ext::kDiseaseSlots; ++s) {
+    DiseaseSlotEntry& e = w->MutableDiseaseSlot(src, s);
+    if (e.idx == 0xFF) break;
+    const int32_t amount = static_cast<int32_t>(fraction * static_cast<float>(e.count));
+    if (amount <= 0) continue;
+    const int32_t remaining = e.count - amount;
+    if (remaining < 1) {
+      e = DiseaseSlotEntry{};
+      drained = true;
+    } else {
+      e.count = remaining;
+    }
+  }
+  if (drained) CompactExtraDiseaseSlots(w, src);
+}
+
+// ------------------------------------------------------------- the read half of the ABI
+//
+// Every disease one cell holds, DOMINANT FIRST -- which is invariant (b) rather than a sort
+// done here -- into a caller's buffer. Returns how many the cell HAS, which may exceed `max`:
+// the return value sizes the buffer, it does not report the copy. `out` may be null, which
+// counts without copying so a caller can size a buffer before it owns one.
+//
+// It lives here rather than inside `SIM_ExtReadCellDiseases` so that the walk is testable
+// without loading the DLL: gastest owns a real disease table and cells holding three diseases,
+// and vftest owns the export's boundary behaviour. The export is the four lines of argument
+// checking around this call and nothing else.
+//
+// The loop stops at the first empty slot on invariant (a) -- slot 0 empty implies every slot
+// empty -- the same single compare the pair sweep's clean-cell skip is built on.
+inline int32_t ReadCellDiseases(const World& w, size_t c, ext::ExtCellDisease* out,
+                                int32_t max) {
+  const int slots = w.DiseaseSlotCount();
+  int32_t n = 0;
+  for (int s = 0; s < slots; ++s) {
+    const uint8_t idx = SlotIdx(w, c, s);
+    if (idx == 0xFF) break;
+    if (out != nullptr && n < max) {
+      out[n].diseaseIdx = idx;
+      out[n].count = SlotCount(w, c, s);
+      out[n].infest = SlotInfest(w, c, s);
+    }
+    ++n;
+  }
+  return n;
+}
+
+// The consumer's half: `fraction` of each extra slot leaves the cell AND is remembered, so
+// that `World::ExtraDiseaseEndConsume` can report it on "sim.extra_disease_consumed".
+//
+// The plain product is deliberate, and it is the one place this could have been "better" than
+// vanilla and must not be. Slot 0's share is `(int)(count * (take / mass_before))`, truncated,
+// so a consumer that drains a cell leaves slot 0's rounding remainder behind to be destroyed a
+// line later by `ClearCellDisease`. Rounding the extras up to the whole count when the cell
+// empties -- which is what `World::PayloadConsume` correctly does for a liquid payload, where
+// the remainder is a real quantity of matter with nowhere to go -- would make a germ in slot 3
+// survive a consumer that a germ in slot 0 does not.
+inline void ConsumeExtraDiseaseSlots(World* w, size_t cell, float fraction) {
+  if (!w->MultiDisease() || !w->DiseaseSlotsMaybeUsed()) return;
+  bool drained = false;
+  for (int s = 1; s < ext::kDiseaseSlots; ++s) {
+    DiseaseSlotEntry& e = w->MutableDiseaseSlot(cell, s);
+    if (e.idx == 0xFF) break;
+    const int32_t amount = static_cast<int32_t>(fraction * static_cast<float>(e.count));
+    if (amount <= 0) continue;
+    w->NoteExtraDiseaseConsumed(e.idx, amount);
+    const int32_t remaining = e.count - amount;
+    if (remaining < 1) {
+      e = DiseaseSlotEntry{};
+      drained = true;
+    } else {
+      e.count = remaining;
+    }
+  }
+  if (drained) CompactExtraDiseaseSlots(w, cell);
+}
+
+// Restores both invariants. Called after every write that can break one, which is every
+// write: an add, a transfer, a growth step.
+//
+// THE EMPTY-SLOT FAST PATH, and the measurement that forced it. Before it, the two loops
+// below ran unconditionally on every call: `bench --settle 4000` on the asteroid makes
+// 4,936,443 `AddDiseaseToCell` calls per 50 measured ticks, 99.99% of them no-ops, and
+// `StepDiseasePostProcess`'s ageing pass adds one call for every cell in the world every
+// substep on top of that. Fourteen scattered reads into an 8.37 MB array, ~1.4M of them a
+// frame, for a cell that holds one disease or none. That was the whole of the unexplained
+// +0.55 ms on `StepGasPressure` and most of the +0.72 ms on `StepDisease`; an earlier
+// comment here claimed "a clean cell exits on the first compare", which was not what the
+// code did.
+//
+// Two gates, cheapest first, and they are two because neither alone is enough:
+//
+//   (a) THE GLOBAL LATCH. No cell has ever claimed a slot, so there is nothing to walk and
+//       not even one scattered read is paid. Free on the world this policy is actually for
+//       -- the slot count is chosen to make overflow rare -- but it is GLOBAL, so it stops paying the
+//       moment one cell anywhere overflows.
+//   (b) THE PER-CELL TEST. Slot 1 empty means slots 2..7 are empty by invariant (a), so the
+//       only slot that can hold anything is slot 0 and the whole normalisation collapses to
+//       vanilla's own zero test. One scattered read instead of fourteen, and unlike (a) it
+//       keeps paying at real occupancy: a world where one cell in a hundred holds two
+//       diseases still takes this exit on the other ninety-nine.
+//
+// Why the collapse is exact rather than close. With slots 1..7 empty: step 1 can only reach
+// slot 0; step 2 leaves `write` at 0 or 1 and moves nothing; step 3 needs `write >= 2` and
+// never runs. So the body below, entered in that state, does exactly what this line does.
+inline void NormalizeDiseaseSlots(World* w, const DiseaseTable& table, size_t c) {
+  if (!w->DiseaseSlotsMaybeUsed() || w->DiseaseSlot(c, 1).idx == 0xFF) {
+    if (w->DiseaseIdx(c) != 0xFF && w->Disease()[c].count <= 0) ClearSlot(w, c, 0);
+    return;
+  }
+
+  const int slots = ext::kDiseaseSlots;
+
+  // 1. A slot whose count has reached zero or below stops existing, which is vanilla's own
+  //    rule for the cell applied to the slot.
+  for (int s = 0; s < slots; ++s) {
+    if (SlotIdx(*w, c, s) != 0xFF && SlotCount(*w, c, s) <= 0) ClearSlot(w, c, s);
+  }
+
+  // 2. Compact, preserving relative order so the result does not depend on which slot
+  //    happened to empty.
+  int write = 0;
+  for (int s = 0; s < slots; ++s) {
+    if (SlotIdx(*w, c, s) == 0xFF) continue;
+    if (write != s) {
+      CopySlot(w, table, c, s, write);
+      ClearSlot(w, c, s);
+    }
+    ++write;
+  }
+
+  // 3. Dominant first. Strictly greater, so a tie keeps the slot that was already ahead and
+  //    the order does not churn between two equal diseases on every substep.
+  if (write >= 2) {
+    int best = 0;
+    float best_claim = SlotClaim(table, *w, c, 0);
+    for (int s = 1; s < write; ++s) {
+      const float claim = SlotClaim(table, *w, c, s);
+      if (claim > best_claim) {
+        best_claim = claim;
+        best = s;
+      }
+    }
+    if (best != 0) SwapSlots(w, table, c, 0, best);
+  }
+}
+
+// ---------------------------------------------------- install a load's disease slots
+//
+// Called at the top of the first frame after a load that runs physics, after the policy has
+// reached the world and before any kernel (simdll.cpp, beside `SetMultiDisease`). See
+// `World::PendingDiseaseSlots` for why a load cannot do this itself. Every entry leaves the
+// pending list here, installed or dropped, and nothing is ever installed later than this.
+//
+// An entry is DROPPED, and counted, when:
+//   * the policy is off -- the same rule as switching it off, which destroys the extra slots
+//     rather than merging them into slot 0 (`World::SetMultiDisease`);
+//   * its cell no longer holds, in slot 0, the disease the blob had there. Queued messages
+//     and the load-time state transitions run between the load and this frame; an entry
+//     belongs beside its dominant disease, and a cell that has lost that disease has lost the
+//     context the entry was saved in;
+//   * this disease table does not know its hash (a mod's disease uninstalled), or it names
+//     the disease slot 0 already holds, or the cell has no free slot left for it. Our own
+//     writer produces neither of the last two; a hand-edited blob can.
+//
+// What survives goes through `WriteSlot`, the funnel, and each touched cell is normalized
+// afterwards, so both invariants hold whatever order the blob listed a cell's slots in.
+inline void InstallPendingDiseaseSlots(World* w, const DiseaseTable& table) {
+  std::vector<PendingDiseaseSlot> pending = w->TakePendingDiseaseSlots();
+  if (pending.empty()) return;
+  if (!w->MultiDisease()) {
+    w->SetDiseaseSlotInstallResult(0, static_cast<int32_t>(pending.size()));
+    return;
+  }
+  int32_t restored = 0;
+  int32_t dropped = 0;
+  std::vector<size_t> touched;
+  for (const PendingDiseaseSlot& pd : pending) {
+    const SaveDiseaseSlot& e = pd.entry;
+    const size_t c = static_cast<size_t>(e.cell);
+    if (e.cell < 0 || c >= w->PaddedCount() || pd.slot0_hash == 0 || w->DiseaseIdx(c) == 0xFF ||
+        w->Disease()[c].diseaseHash != pd.slot0_hash) {
+      ++dropped;
+      continue;
+    }
+    const uint8_t idx = table.IndexOfHash(e.diseaseHash);
+    if (idx == 0xFF || idx == w->DiseaseIdx(c)) {
+      ++dropped;
+      continue;
+    }
+    int free_slot = -1;
+    bool duplicate = false;
+    for (int s = 1; s < ext::kDiseaseSlots; ++s) {
+      const uint8_t held = w->DiseaseSlot(c, s).idx;
+      if (held == 0xFF) {
+        free_slot = s;
+        break;
+      }
+      if (held == idx) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate || free_slot < 0) {
+      ++dropped;
+      continue;
+    }
+    WriteSlot(w, table, c, free_slot, idx, e.count, e.infest, e.accum);
+    ++restored;
+    if (touched.empty() || touched.back() != c) touched.push_back(c);
+  }
+  for (size_t c : touched) NormalizeDiseaseSlots(w, table, c);
+  w->SetDiseaseSlotInstallResult(restored, dropped);
+}
+
+// The multi-slot half of `AddDiseaseToCell`. Same signature, same meaning: `count` germs of
+// `idx` arrive at `cell`.
+//
+// Four outcomes, and only the last one loses information:
+//
+//   * The cell already holds this disease: the counts add. No infestation reset, because the
+//     cell's identity did not change -- vanilla's rule, applied per slot.
+//   * A free slot: the newcomer takes it, at infestation age 0, which is what vanilla does
+//     when a cell's disease changes identity.
+//   * A free slot but nothing to put in it (`count <= 0`, a removal of a disease this cell
+//     does not have): nothing happens. Vanilla would have run a merge here whose arithmetic
+//     divides by a zero claim; there is no information to preserve and no reason to inherit
+//     the edge case.
+//   * NO free slot -- the overflow case, and the only place germs are still destroyed. Today's
+//     `MergeDiseaseCounts` runs between the newcomer and the WEAKEST resident. That is the
+//     vanilla rule applied at the boundary rather than a new rule invented for it, so the
+//     failure mode of this model is the current model.
+inline void AddDiseaseToCellMulti(World* w, const DiseaseTable& table, size_t cell,
+                                  uint8_t idx, int32_t count) {
+  const int slots = ext::kDiseaseSlots;
+
+  // A no-op add still reaches vanilla's zero test, which is how a cell left holding a
+  // non-positive count gets cleared. Normalizing is that test over every slot.
+  if (idx == 0xFF || count == 0) {
+    NormalizeDiseaseSlots(w, table, cell);
+    return;
+  }
+
+  int match = -1;
+  int free_slot = -1;
+  for (int s = 0; s < slots; ++s) {
+    const uint8_t si = SlotIdx(*w, cell, s);
+    if (si == idx) {
+      match = s;
+      break;
+    }
+    // Invariant (a) means the first empty slot is the only one worth remembering.
+    if (si == 0xFF) {
+      free_slot = s;
+      break;
+    }
+  }
+
+  if (match >= 0) {
+    WriteSlot(w, table, cell, match, idx, SlotCount(*w, cell, match) + count,
+              SlotInfest(*w, cell, match), SlotAccum(*w, cell, match));
+  } else if (free_slot >= 0) {
+    if (count > 0) WriteSlot(w, table, cell, free_slot, idx, count, 0, 0.0f);
+  } else {
+    int weakest = 0;
+    float weakest_claim = SlotClaim(table, *w, cell, 0);
+    for (int s = 1; s < slots; ++s) {
+      const float claim = SlotClaim(table, *w, cell, s);
+      if (claim < weakest_claim) {
+        weakest_claim = claim;
+        weakest = s;
+      }
+    }
+    const uint8_t cur_idx = SlotIdx(*w, cell, weakest);
+    const DiseaseMerge m =
+        MergeDiseaseCounts(table, cur_idx, SlotCount(*w, cell, weakest), idx, count);
+    if (!m.valid) return;
+    // Vanilla resets the infestation age when the identity changes and keeps the growth
+    // remainder unless the slot empties, which `NormalizeDiseaseSlots` then does.
+    const uint8_t infest = m.idx == cur_idx ? SlotInfest(*w, cell, weakest) : 0;
+    WriteSlot(w, table, cell, weakest, m.idx, m.count, infest,
+              SlotAccum(*w, cell, weakest));
+  }
+
+  NormalizeDiseaseSlots(w, table, cell);
+}
+
 // `Disease::AddDiseaseToCell`. Merges `count` germs of `idx` into whatever the
 // cell already holds and writes the result back.
 //
@@ -171,6 +688,11 @@ inline DiseaseMerge MergeDiseaseCounts(const DiseaseTable& table, uint8_t idx_a,
 // disease it already had does not.
 inline void AddDiseaseToCell(World* w, const DiseaseTable& table, size_t cell, uint8_t idx,
                              int32_t count) {
+  // ext::kSetMultiDiseasePolicy. Everything below this line is the vanilla body, untouched.
+  if (w->MultiDisease()) {
+    AddDiseaseToCellMulti(w, table, cell, idx, count);
+    return;
+  }
   const uint8_t cur_idx = w->DiseaseIdx(cell);
   const int32_t cur_count = w->Disease()[cell].count;
 
@@ -196,6 +718,173 @@ inline void AddDiseaseToCell(World* w, const DiseaseTable& table, size_t cell, u
   w->MutableDisease(cell).diseaseHash = 0;
   w->MutableDiseaseInfest(cell) = 0;
   w->MutableDiseaseAccum(cell) = 0.0f;
+}
+
+// ------------------------------------------ the extras' half of master's germ carriers
+//
+// Master grew a dozen germ carriers while this policy was being built on its own branch: the
+// liquid mover's share, both displacements' slices and whole-cell moves, the
+// off-gas and sublimation deliveries, partial melt, the overfull liquid's upward
+// push, and the ore and falling-liquid hand-offs (spawned, frozen and condensed, and the transition ore).
+// Each moves slot 0 by vanilla's own rule. These five helpers give every one of them the
+// same rule for slots 1..7, so a minor disease travels exactly as the dominant one would:
+//
+//   load   the cell's extra diseases, from the LIVE cell or from the substep's SNAPSHOT --
+//          whichever the call site prices slot 0 against;
+//   share  each one's share, `(int)(fraction * (float)count)`, truncated like slot 0's;
+//   deliver  into a destination cell, merged by `AddDiseaseToCell`;
+//   pay    the same shares out of the source's live slots, matched by disease index (see
+//          `TransferExtraDiseaseSlots` for why by index);
+//   hand off  to the game, when the record that carries slot 0 has room for one disease only:
+//          the extras go out on "sim.extra_disease_consumed" with a hand-off kind and the
+//          record's game cell as the id.
+//
+// All of it is empty -- `n == 0`, every loop zero trips -- with the policy off, and while no
+// cell has ever overflowed into slot 1.
+struct ExtraGerms {
+  int n = 0;
+  uint8_t idx[ext::kDiseaseSlots - 1];
+  int32_t count[ext::kDiseaseSlots - 1];
+};
+
+inline void LoadExtraGermsLive(const World& w, size_t c, ExtraGerms* g) {
+  g->n = 0;
+  if (!w.MultiDisease() || !w.DiseaseSlotsMaybeUsed()) return;
+  for (int s = 1; s < ext::kDiseaseSlots; ++s) {
+    const DiseaseSlotEntry& e = w.DiseaseSlot(c, s);
+    if (e.idx == 0xFF) break;
+    if (e.count <= 0) continue;
+    g->idx[g->n] = e.idx;
+    g->count[g->n] = e.count;
+    ++g->n;
+  }
+}
+
+// `snap` is the extra slots' half of the snapshot the call site's slot 0 is priced against
+// (`DiseaseSweepStartSlots` beside `DiseaseSweepStart`, `GasDiseaseSweepStartSlots` beside
+// `GasDiseaseSweepStart`). One that was not taken for this grid loads nothing, as
+// `TransferExtraDiseaseSlots` refuses it.
+inline void LoadExtraGermsSnapshot(const World& w, const std::vector<DiseaseSlotEntry>& snap,
+                                   size_t c, ExtraGerms* g) {
+  g->n = 0;
+  if (!w.MultiDisease() || !w.DiseaseSlotsMaybeUsed()) return;
+  const size_t k = static_cast<size_t>(kExtraDiseaseSlots);
+  if (snap.size() != w.PaddedCount() * k) return;
+  for (size_t s = 0; s < k; ++s) {
+    const DiseaseSlotEntry& e = snap[c * k + s];
+    if (e.idx == 0xFF) break;
+    if (e.count <= 0) continue;
+    g->idx[g->n] = e.idx;
+    g->count[g->n] = e.count;
+    ++g->n;
+  }
+}
+
+inline void ShareExtraGerms(const ExtraGerms& g, float fraction, int32_t* out) {
+  for (int i = 0; i < g.n; ++i) {
+    out[i] = static_cast<int32_t>(fraction * static_cast<float>(g.count[i]));
+  }
+}
+
+inline void DeliverExtraGerms(World* w, const DiseaseTable& table, size_t dst,
+                              const ExtraGerms& g, const int32_t* share) {
+  for (int i = 0; i < g.n; ++i) {
+    if (share[i] > 0) AddDiseaseToCell(w, table, dst, g.idx[i], share[i]);
+  }
+}
+
+inline void PayExtraGerms(World* w, size_t src, const ExtraGerms& g, const int32_t* share) {
+  if (g.n == 0) return;
+  bool drained = false;
+  for (int i = 0; i < g.n; ++i) {
+    if (share[i] <= 0) continue;
+    for (int t = 1; t < ext::kDiseaseSlots; ++t) {
+      DiseaseSlotEntry& l = w->MutableDiseaseSlot(src, t);
+      if (l.idx != g.idx[i]) continue;
+      const int32_t remaining = l.count - share[i];
+      if (remaining < 1) {
+        l = DiseaseSlotEntry{};
+        drained = true;
+      } else {
+        l.count = remaining;
+      }
+      break;
+    }
+  }
+  if (drained) CompactExtraDiseaseSlots(w, src);
+}
+
+inline void HandOffExtraGerms(World* w, int32_t kind, int64_t game_cell, const ExtraGerms& g,
+                              const int32_t* share) {
+  for (int i = 0; i < g.n; ++i) {
+    if (share[i] > 0) {
+      w->NoteExtraDiseaseHandedOff(kind, static_cast<int32_t>(game_cell), g.idx[i], share[i]);
+    }
+  }
+}
+
+// ----------------------------------------------- the transfer half: every slot, not slot 0
+//
+// `fraction` of each of `src`'s EXTRA slots moves to `dst`, priced against `snap` -- the
+// start-of-substep copy -- exactly as the caller prices slot 0. Slot 0 is not touched here:
+// its transfer is vanilla's own code and stays vanilla's own code, bit for bit.
+//
+// WHY THE SNAPSHOT AND NOT THE GRID. See `GasDiseaseSweepStartSlots` in world.h. In one word:
+// the three directional hits have to price against one fixed number or the same disease leaves
+// a cell at a different rate depending on which slot it is sitting in.
+//
+// WHY THE SNAPSHOT ENTRY IS MATCHED TO A LIVE SLOT BY DISEASE INDEX AND NOT BY SLOT NUMBER.
+// A cell that has RECEIVED germs earlier in this same sweep has had `NormalizeDiseaseSlots`
+// run on it by `AddDiseaseToCellMulti`, which re-sorts by dominance -- so snapshot slot 3 and
+// live slot 3 need not be the same disease. Matching by index makes this conservative in the
+// one direction that matters: a disease the snapshot lists but the live cell no longer holds
+// in slots 1..7 is SKIPPED rather than guessed at, and a disease promoted into slot 0 since
+// the snapshot is left to slot 0's own transfer, so nothing can move twice.
+//
+// The live search does not break on the first empty slot, because this loop itself can have
+// just emptied one. The compaction at the end is what closes that hole again.
+inline void TransferExtraDiseaseSlots(World* w, const DiseaseTable& table,
+                                      const std::vector<DiseaseSlotEntry>& snap, size_t src,
+                                      size_t dst, float fraction) {
+  if (!w->MultiDisease() || !w->DiseaseSlotsMaybeUsed()) return;
+  // The per-cell gate, the same one `NormalizeDiseaseSlots` takes: slot 1 empty means this
+  // cell has nothing past the dominant disease and there is nothing here to move.
+  if (w->DiseaseSlot(src, 1).idx == 0xFF) return;
+  const size_t k = static_cast<size_t>(kExtraDiseaseSlots);
+  // A policy that is on but whose snapshot has not been taken for this grid is a
+  // half-initialised state, not a licence to read a stale one -- `StepDiseaseDiffusion` makes
+  // the same refusal about its own snapshot for the same reason.
+  if (snap.size() != w->PaddedCount() * k) return;
+  const size_t base = src * k;
+
+  bool drained = false;
+  for (int s = 1; s < ext::kDiseaseSlots; ++s) {
+    const DiseaseSlotEntry e = snap[base + static_cast<size_t>(s - 1)];
+    if (e.idx == 0xFF) break;  // invariant (a) held when the snapshot was taken
+    if (e.count <= 0) continue;
+    const int32_t amount = static_cast<int32_t>(fraction * static_cast<float>(e.count));
+    if (amount <= 0) continue;
+    int live = -1;
+    for (int t = 1; t < ext::kDiseaseSlots; ++t) {
+      if (w->DiseaseSlot(src, t).idx == e.idx) {
+        live = t;
+        break;
+      }
+    }
+    if (live < 0) continue;
+    AddDiseaseToCell(w, table, dst, e.idx, amount);
+    // `AddDiseaseToCell` normalises the DESTINATION, never the source, so `live` is still the
+    // slot it was a line ago.
+    DiseaseSlotEntry& l = w->MutableDiseaseSlot(src, live);
+    const int32_t remaining = l.count - amount;
+    if (remaining < 1) {
+      l = DiseaseSlotEntry{};
+      drained = true;
+    } else {
+      l.count = remaining;
+    }
+  }
+  if (drained) CompactExtraDiseaseSlots(w, src);
 }
 
 // `Disease::GetDiffusionScale`. How fast this cell lets germs out, or zero if
@@ -226,6 +915,134 @@ inline float DiseaseDiffusionScale(const World& w, const ElementTable& elements,
   if (start[cell].count < g.minDiffusionCount) return 0.0f;
   if (start[cell].infest < g.minDiffusionInfestationTickCount) return 0.0f;
   return g.diffusionScale;
+}
+
+// ---------------------------------------------- the multi-slot pair sweep and growth sweep
+
+// One disease as the pre-sweep snapshot saw it. The pair sweep prices every transfer against
+// these and never against the live grid, for the reason `DiseaseDiffusionScale` gives at
+// length: reading live costs a cell its diffusion the moment one transfer drops it under
+// `minDiffusionCount`, and Klei prices all of a cell's transfers against the same number.
+struct SnapDisease {
+  uint8_t idx;
+  int32_t count;
+  uint8_t infest;
+};
+
+// A cell's diseases as the snapshot saw them, dominant first, empties dropped. Returns how
+// many there were. `out` must hold `ext::kDiseaseSlots`.
+inline int SnapshotDiseases(const std::vector<DiseaseEntry>& start,
+                            const std::vector<DiseaseSlotEntry>& slots, size_t c,
+                            SnapDisease* out) {
+  int n = 0;
+  if (start[c].idx != 0xFF) {
+    out[n++] = SnapDisease{start[c].idx, start[c].count, start[c].infest};
+  } else {
+    // Invariant (a): slot 0 empty means every slot is empty, so there is nothing to scan.
+    return 0;
+  }
+  if (slots.empty()) return n;
+  const size_t base = c * static_cast<size_t>(kExtraDiseaseSlots);
+  for (int k = 0; k < kExtraDiseaseSlots; ++k) {
+    const DiseaseSlotEntry& e = slots[base + static_cast<size_t>(k)];
+    if (e.idx == 0xFF) break;
+    out[n++] = SnapDisease{e.idx, e.count, e.infest};
+  }
+  return n;
+}
+
+// `Disease::GetDiffusionScale` for one disease of one cell, taking the count and the
+// infestation age as arguments rather than reading them out of a single-disease snapshot.
+// The gates and their order are the vanilla function's, unchanged.
+inline float DiseaseDiffusionScaleFor(const World& w, const DiseaseTable& table, size_t cell,
+                                      uint8_t idx, int32_t count, uint8_t infest) {
+  const DiseaseInfo* d = table.Get(idx);
+  if (d == nullptr) return 0.0f;
+  const uint16_t elem = w.Phase(cell).element;
+  if (elem >= d->growth.size()) return 0.0f;
+  const ElemGrowthInfo& g = d->growth[elem];
+  if (count < g.minDiffusionCount) return 0.0f;
+  if (infest < g.minDiffusionInfestationTickCount) return 0.0f;
+  return g.diffusionScale;
+}
+
+// One pair of neighbouring cells, per disease.
+//
+// This is the vanilla pair rule applied once for each disease the pair holds between them,
+// and the important thing is what is MISSING: vanilla's fourth branch, the cross-index fight
+// where the stronger disease exports into the weaker and one of them is destroyed, has no
+// counterpart here. Two different diseases meeting is no longer a fight, because both now fit.
+// The fight still exists -- it is in `AddDiseaseToCellMulti`'s overflow arm and nowhere else.
+//
+// The phase gate comes first and is unchanged: two cells in different states never exchange,
+// so germs still do not cross between a gas and the liquid bubbling through it.
+inline void DiseaseUpdatePairMulti(World* w, const ElementTable& elements,
+                                   const DiseaseTable& table,
+                                   const std::vector<DiseaseEntry>& start,
+                                   const std::vector<DiseaseSlotEntry>& slots, size_t a,
+                                   size_t b, float diffusion_share) {
+  const uint8_t state_a = elements.At(w->Phase(a).element).state & 3;
+  const uint8_t state_b = elements.At(w->Phase(b).element).state & 3;
+  if (state_a != state_b) return;
+
+  SnapDisease da[ext::kDiseaseSlots];
+  SnapDisease db[ext::kDiseaseSlots];
+  const int na = SnapshotDiseases(start, slots, a, da);
+  const int nb = SnapshotDiseases(start, slots, b, db);
+  if (na == 0 && nb == 0) return;
+
+  // A's diseases in slot order, then B's that A does not have, also in slot order. Fixed and
+  // independent of anything but the snapshot, so the sweep stays order-independent across
+  // pairs the way the single-slot one is.
+  bool b_taken[ext::kDiseaseSlots] = {};
+
+  auto transfer = [&](uint8_t idx, int32_t count_a, uint8_t infest_a, bool has_a,
+                      int32_t count_b, uint8_t infest_b, bool has_b) {
+    int32_t to_a = 0;
+    int32_t to_b = 0;
+    if (has_a && has_b) {
+      const int32_t diff = count_b - count_a;
+      // The richer cell's element sets the rate, exactly as the single-slot rule does.
+      const bool from_b = diff > 0;
+      const float scale = DiseaseDiffusionScaleFor(*w, table, from_b ? b : a, idx,
+                                                   from_b ? count_b : count_a,
+                                                   from_b ? infest_b : infest_a);
+      to_a = static_cast<int32_t>(scale * (static_cast<float>(diff) * diffusion_share));
+      to_b = -to_a;
+    } else if (has_b) {
+      const float scale = DiseaseDiffusionScaleFor(*w, table, b, idx, count_b, infest_b);
+      to_a = static_cast<int32_t>(static_cast<float>(count_b) * diffusion_share * scale);
+      to_b = -to_a;
+    } else {
+      const float scale = DiseaseDiffusionScaleFor(*w, table, a, idx, count_a, infest_a);
+      const int32_t amount =
+          static_cast<int32_t>(static_cast<float>(count_a) * diffusion_share * scale);
+      to_a = -amount;
+      to_b = amount;
+    }
+    if (to_a != 0) AddDiseaseToCell(w, table, a, idx, to_a);
+    if (to_b != 0) AddDiseaseToCell(w, table, b, idx, to_b);
+  };
+
+  for (int i = 0; i < na; ++i) {
+    int j = -1;
+    for (int k = 0; k < nb; ++k) {
+      if (db[k].idx == da[i].idx) {
+        j = k;
+        break;
+      }
+    }
+    if (j >= 0) {
+      b_taken[j] = true;
+      transfer(da[i].idx, da[i].count, da[i].infest, true, db[j].count, db[j].infest, true);
+    } else {
+      transfer(da[i].idx, da[i].count, da[i].infest, true, 0, 0, false);
+    }
+  }
+  for (int k = 0; k < nb; ++k) {
+    if (b_taken[k]) continue;
+    transfer(db[k].idx, 0, 0, false, db[k].count, db[k].infest, true);
+  }
 }
 
 // One pair of neighbouring cells, `Disease::UpdateCells`.
@@ -332,17 +1149,122 @@ inline void StepDiseaseDiffusion(World* w, const ElementTable& elements,
   const std::vector<DiseaseEntry>& start = DiseaseSweepStart();
   if (start.size() != w->PaddedCount()) return;
   const float share = g_tunables.disease_diffusion_share;  // tunables.h, THE ONE RULE
+  // ext::kSetMultiDiseasePolicy: the extra slots' half of the same copy, retaken at the same
+  // instant as slot 0's above, after the liquid sweeps moved germs. A no-op, and no
+  // allocation, when the policy is off.
+  const bool multi = w->MultiDisease();
+  RefreshDiseaseSlotSnapshot(DiseaseSweepStartSlots(), *w, ri, pw, w->PaddedHeight(), r.x0, r.y0,
+                             r.x1, r.y1);
+  const std::vector<DiseaseSlotEntry>& slots = DiseaseSweepStartSlots();
+  // A policy that is on but whose snapshot has not been taken for this grid is a
+  // half-initialised state, not a licence to read a stale one.
+  if (multi && slots.size() != w->PaddedCount() * static_cast<size_t>(kExtraDiseaseSlots)) {
+    return;
+  }
   for (int32_t y = r.y0; y < r.y1; ++y) {
     ONI_EXAMINED(kDisease, r.x1 - r.x0);
     for (int32_t x = r.x0; x < r.x1; ++x) {
       const size_t c = static_cast<size_t>(y) * pw + x;
+      // The clean-pair skip, and the single compare invariant (a) exists to protect. Under
+      // the policy, slot 0 empty means every slot of that cell is empty, so this test is as
+      // complete with eight slots as it is with one.
       if (start[c].idx != 0xFF || start[c + 1].idx != 0xFF) {
-        DiseaseUpdatePair(w, elements, table, start, c, c + 1, share);
+        if (multi) {
+          DiseaseUpdatePairMulti(w, elements, table, start, slots, c, c + 1, share);
+        } else {
+          DiseaseUpdatePair(w, elements, table, start, c, c + 1, share);
+        }
       }
       if (start[c].idx != 0xFF || start[c + pw].idx != 0xFF) {
-        DiseaseUpdatePair(w, elements, table, start, c, c + pw, share);
+        if (multi) {
+          DiseaseUpdatePairMulti(w, elements, table, start, slots, c, c + pw, share);
+        } else {
+          DiseaseUpdatePair(w, elements, table, start, c, c + pw, share);
+        }
       }
     }
+  }
+}
+
+// Growth and decay for one cell, once per slot. The arithmetic inside the loop is vanilla's,
+// transcribed field for field onto a slot rather than a cell, and that is the whole change:
+// each disease now decays on ITS OWN temperature band and keeps ITS OWN growth remainder,
+// which is the reason a single slot could not represent two diseases in the first place.
+//
+// The crowding rule still reads the CELL's mass, because crowding is about how much matter
+// the germs are living in and the cell has one mass however many diseases are in it. Two
+// diseases in a wisp of gas are each measured against that wisp, not against half of it.
+inline void GrowCellMulti(World* w, const DiseaseTable& table, bool radiation_enabled,
+                          size_t c, const Tunables& tun) {
+  if (w->DiseaseIdx(c) == 0xFF) return;  // invariant (a): nothing else can be occupied
+  const int slots = ext::kDiseaseSlots;
+  const PhaseEntry& cell = w->Phase(c);
+
+  for (int sl = 0; sl < slots; ++sl) {
+    const uint8_t idx = SlotIdx(*w, c, sl);
+    if (idx == 0xFF) break;  // invariant (a) again: the tail is empty
+    const DiseaseInfo* d = table.Get(idx);
+    if (d == nullptr) continue;
+    if (cell.element >= d->growth.size()) continue;
+    const ElemGrowthInfo& g = d->growth[cell.element];
+
+    const float temp_factor = DiseaseTemperatureFactor(*d, cell.temperature, tun);
+    const float count = static_cast<float>(SlotCount(*w, c, sl));
+    float delta = count * temp_factor + SlotAccum(*w, c, sl) - count;
+
+    const float min_count = cell.mass * g.minCountPerKG;
+    bool crowded = true;
+    if (!(min_count > count)) {
+      if (!(count > cell.mass * g.maxCountPerKG)) {
+        delta += (DiseaseDecayFactor(g.populationHalfLife, tun) - 1.0f) * count;
+        crowded = false;
+      }
+    }
+    if (crowded) {
+      const float again = static_cast<float>(SlotCount(*w, c, sl));
+      if (again < min_count) {
+        delta += g.underPopulationDeathRate * -tun.substep_seconds;
+      } else {
+        delta += (DiseaseDecayFactor(g.overPopulationHalfLife, tun) - 1.0f) * count;
+      }
+    }
+
+    if (radiation_enabled) {
+      delta -= w->Radiation()[c] * d->radiation_kill_rate;
+    }
+
+    const int32_t whole = static_cast<int32_t>(delta);
+    WriteSlot(w, table, c, sl, idx, SlotCount(*w, c, sl) + whole, SlotInfest(*w, c, sl),
+              delta - static_cast<float>(whole));
+  }
+}
+
+// The ageing half. Slot 0 is aged on EVERY cell, infected or not, because vanilla ages every
+// cell -- a cell the growth pass emptied is cleared to age 0 and then immediately ticked to 1,
+// and that off-by-one is observable through `minDiffusionInfestationTickCount`.
+//
+// Empty slots past the first are skipped rather than aged, and that is unobservable rather
+// than merely cheap: an empty slot's age is read by nothing (`DiseaseDiffusionScaleFor` is
+// only reached for a disease the snapshot found), and a slot that is claimed later is written
+// with age 0 explicitly. Ageing them would mean touching every one of the seven extra slots of
+// every clean cell in the world on every substep, which is the whole grid, every substep,
+// for a number nobody reads.
+inline void AgeCellMulti(World* w, size_t c, int32_t max_infestation) {
+  const int32_t next0 = w->DiseaseInfest()[c] + 1;
+  w->MutableDiseaseInfest(c) =
+      next0 < max_infestation ? static_cast<uint8_t>(next0) : static_cast<uint8_t>(max_infestation);
+
+  if (w->DiseaseIdx(c) == 0xFF) return;
+  for (int sl = 1; sl < ext::kDiseaseSlots; ++sl) {
+    // Read through the const accessor first: `MutableDiseaseSlot` sets the "some cell may hold
+    // a second disease" latch, so taking it for an EMPTY slot set the latch on the first
+    // infected cell of every substep, and lever (a) of `NormalizeDiseaseSlots` never paid in a
+    // policy-on world with germs (found in review).
+    if (w->DiseaseSlot(c, sl).idx == 0xFF) break;
+    DiseaseSlotEntry& e = w->MutableDiseaseSlot(c, sl);
+    const int32_t next = e.infest + 1;
+    e.infest = next < max_infestation ? static_cast<uint8_t>(next)
+                                      : static_cast<uint8_t>(max_infestation);
   }
 }
 
@@ -375,6 +1297,7 @@ inline void StepDiseasePostProcess(World* w, const ElementTable& elements,
   (void)elements;
   const World::PaddedRect& r = w->PaddedRegion(ri);
   const int32_t pw = w->PaddedWidth();
+  const bool multi = w->MultiDisease();
   const Tunables tun = g_tunables;  // tunables.h, THE ONE RULE
   const float neg_substep = -tun.substep_seconds;
   const int32_t max_infestation = tun.max_infestation_ticks;
@@ -383,6 +1306,10 @@ inline void StepDiseasePostProcess(World* w, const ElementTable& elements,
     ONI_EXAMINED(kDisease, r.x1 - r.x0);
     for (int32_t x = r.x0; x < r.x1; ++x) {
       const size_t c = static_cast<size_t>(y) * pw + x;
+      if (multi) {
+        GrowCellMulti(w, table, radiation_enabled, c, tun);
+        continue;
+      }
       const uint8_t idx = w->DiseaseIdx(c);
       if (idx == 0xFF) continue;
       const DiseaseInfo* d = table.Get(idx);
@@ -431,6 +1358,15 @@ inline void StepDiseasePostProcess(World* w, const ElementTable& elements,
   for (int32_t y = r.y0; y < r.y1; ++y) {
     for (int32_t x = r.x0; x < r.x1; ++x) {
       const size_t c = static_cast<size_t>(y) * pw + x;
+      if (multi) {
+        // The same two steps in the same order -- clear what the growth pass emptied, then
+        // age -- with the clear generalised to every slot. `NormalizeDiseaseSlots` also
+        // re-sorts dominance, which the growth pass can have broken: a disease outside its
+        // temperature band shrinks while the one beside it does not.
+        NormalizeDiseaseSlots(w, table, c);
+        AgeCellMulti(w, c, max_infestation);
+        continue;
+      }
       if (w->Disease()[c].count <= 0) {
         w->MutableDiseaseIdx(c) = 0xFF;
         w->MutableDisease(c).count = 0;

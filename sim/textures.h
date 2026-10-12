@@ -248,9 +248,24 @@ inline uint32_t LiquidGradientColour(const Element& e, float pos) {
 //
 // `currentSunlightIntensity` from `NewGameFrame` is **not** an input: every scenario here
 // sends it as zero and Klei still lights the top row at 255.
+// The rest of a world's column under a cell that took the last of the beam: zero, written. The
+// texture is not cleared per frame (see `ComputeSunlight`), so "dark below" has to be a write.
+inline void DarkenBelow(std::vector<uint8_t>* out, int32_t x, int32_t y, int32_t y0, int32_t gw) {
+  for (int32_t yy = y - 1; yy >= y0; --yy) {
+    const size_t game = static_cast<size_t>(yy) * static_cast<size_t>(gw) + static_cast<size_t>(x);
+    if (game < out->size()) (*out)[game] = 0;
+  }
+}
+
 inline void ComputeSunlight(const World& w, const ElementTable& table,
                             const ProjectionBuffers& projected, std::vector<uint8_t>* out) {
-  std::fill(out->begin(), out->end(), static_cast<uint8_t>(0));
+  // NO CLEAR. Klei's texture is written only inside the registered worlds and never zeroed, so a
+  // cell that leaves every world keeps the value it last had. Measured on `freecells`
+  //: after `SimData_FreeCells` unregisters a lit world, Klei still publishes 255
+  // over the whole freed rectangle and casts no shadow under a granite plug dropped into it two
+  // ticks later, where a per-frame clear read 0 everywhere. Until a world could be removed the
+  // two models were indistinguishable -- a cell outside every world had never been written --
+  // which is why this line stood for five weeks.
   const std::vector<World::WorldOffset>& worlds = w.WorldOffsets();
   if (worlds.empty()) return;
 
@@ -287,6 +302,7 @@ inline void ComputeSunlight(const World& w, const ElementTable& table,
           // that vanilla lets through. The mass-proportional law below is for fluids only.
           exposure -= el.lightAbsorptionFactor;
           if (exposure <= 0.0f) {
+            DarkenBelow(out, x, y, y0, gw);
             break;
           }
           continue;
@@ -295,7 +311,9 @@ inline void ComputeSunlight(const World& w, const ElementTable& table,
           const float full = mass > el.maxMass ? el.maxMass : mass;
           exposure -= full / el.maxMass * el.lightAbsorptionFactor;
           if (exposure <= 0.0f) {
-            // Everything below is dark; the rest of the column is already zero.
+            // Everything below is dark -- written, because with no clear (above) the cells
+            // under the absorber would otherwise keep last frame's light.
+            DarkenBelow(out, x, y, y0, gw);
             break;
           }
         }
@@ -542,7 +560,17 @@ inline uint32_t ApplyDissolvedTint(const World& w, size_t padded, float liquid_m
   return clamp255(out_r) | (clamp255(out_g) << 8) | (clamp255(out_b) << 16);
 }
 
-inline void FillPropertyTextures(const World& w, const ElementTable& table,
+// Pinned to a 64-byte boundary. Where the function starts decides how its loops sit against the
+// fetch blocks, and an edit anywhere earlier in the image moves it: at 16 mod 64 it cost +0.035 ms
+// a frame on bench's granite (Zen 4), with identical code at 0, 32 and 48 mod 64 running fast.
+// Placement only; no behaviour change.
+#if defined(__GNUC__)
+#define ONI_TEXTURES_ALIGNED __attribute__((aligned(64)))
+#else
+#define ONI_TEXTURES_ALIGNED
+#endif
+
+ONI_TEXTURES_ALIGNED inline void FillPropertyTextures(const World& w, const ElementTable& table,
                                  const ProjectionBuffers& projected,
                                  PropertyTextureBuffers* out) {
   ONI_SWEEP(kTextures);

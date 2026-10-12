@@ -203,13 +203,14 @@ published class:
 
 | class | count | what it is |
 |---|---|---|
-| **Parameter** | 17 | data a named phase reads while stepping |
-| **Operation** | 3 | an action applied once during the drain |
+| **Parameter** | 21 | data a named phase reads while stepping |
+| **Operation** | 4 | an action applied once during the drain |
 | **Store** | 9 | the extensible storage: declare a per-cell or per-element array, write it, open a read window or an event stream |
 | **Checkpoint** | 9 | restores run state a save blob cannot carry. Not an extension point at all |
 
-So of 38 ids, 20 change the simulation's behaviour (Parameter and Operation), 9 are the storage
-they are built on, and 9 are a checkpoint ABI that shares the header and the drain.
+So of 43 ids, 25 change the simulation's behaviour (Parameter and Operation), 9 are the storage
+they are built on, and 9 are a checkpoint ABI that shares the header and the drain. Delivery is
+34 queued and 9 immediate.
 
 ### 3.2 The table
 
@@ -261,8 +262,12 @@ applied inside `SIM_HandleMessage`, on the calling thread, before the call retur
 | ONIV | `kSetTunable` | Parameter | **I** | every kernel, which copies the table when it starts | sets one row of `sim/tunables.def`, or restores every row to its default; returns 0 or the refusal reason |
 | ONIW | `kSetVisibilityState` | Checkpoint | **I** | the falling-liquid hand-off | the visibility mask's three buffers, which a load zeroes |
 | ONIX | `kSetLoadIsRestore` | Checkpoint | **I** | the next `Load` | marks the next `Load` as a checkpoint restore, which skips the load-time state transition. One-shot; carries no state |
+| ONIR | `kSetMultiDiseasePolicy` | Parameter | Q | the drain, then the disease passes | lets a cell hold up to eight diseases at once instead of keeping only the strongest; the published disease fields still report the dominant one, so no reader changes. Default is the game's behaviour |
+| ONIT | `kSetPayloadDecay` | Parameter | Q | `StepPayloadMixing` | per-component half-life and floor for a gas-carried amount (odour), so a room airs out to exactly zero. Off unless the property's owner sets it |
+| ONIY | `kSetGasPayloadSettle` | Parameter | Q | `StepPayloadMixing` | how fast a conserved gas-carried amount (smoke) settles out of the air, faster beside a solid cell, and which static property it settles into |
+| ONIZ | `kModifyMixtureCellEnergy` | Operation | Q | drain | signed heat into the one shared temperature of a cell the gas-mixture layer holds, which the game's own energy message refuses |
+| ONI[ | `kPromoteRoomAbsorb` | Parameter | Q | the room gates, as `kPromoteRoom` | promotes a room and moves its gas into the mixture in the same step, so the room does not read as empty |
 
-`ONIR` and `ONIT` are reserved.
 
 ### 3.3 Why nine are immediate
 

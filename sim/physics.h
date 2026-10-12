@@ -14,6 +14,7 @@
 #include "census.h"
 #include "disease.h"
 #include "gas_rooms.h"
+#include "hydro_state.h"
 #include "tunables.h"
 #include "world.h"
 
@@ -405,14 +406,34 @@ inline ConductionCensus g_conduction_census;
 #define ONI_CC(field) ((void)0)
 #endif
 
-// `rooms`: the same promotion gate as `StepGasPressure`. `nullptr` means "no gate" -- the
-// check inside `conduct` below short-circuits on `rooms == nullptr` before touching `room_of`,
-// so this is byte-for-byte the vanilla kernel until a real `RoomGraph` is passed. When it is, a pair with either end in a promoted room exchanges nothing here --
-// vanilla conduction neither heats nor cools a promoted cell, in either direction. It does
-// not make conduction read the mixture's own thermal state for that cell; it only stops
-// vanilla conduction from writing that cell's temperature once the room owns it.
+// `rooms`: the same promotion gate as `StepGasPressure`. `nullptr` (every existing call site, every offline-suite scenario) means "no
+// gate" -- the new check inside `conduct` below short-circuits on `rooms == nullptr` before
+// touching `room_of`, so this is byte-for-byte the old kernel until a real `RoomGraph` is
+// passed. When it is, a pair with an end in a promoted room takes the promoted-room rules
+// below instead of the vanilla pair.
+//
+// MIXTURE CONDUCTION (tunable `MixtureConduction`). Before it the gate refused every such pair, so
+// a promoted room exchanged no heat with its walls and its own pond conducted with nothing:
+// a sprinkler test's box held its fire's heat at ~1100 K for the whole close phase. This was a
+// read-side gap:
+// conduction never read the new engine's thermal state. With the tunable at 1 a pair with a
+// promoted end is classified by mixture OWNERSHIP (`gas::IsMixtureOwnedCell`), the predicate the
+// liquid kernels already gate on, not by room:
+//   * both ends mixture-owned: refused. `MixPair` moves that heat with the mass it moves.
+//   * one end mixture-owned (M), the other (N) a non-owned solid or liquid with mass: M's
+//     mixture conducts with N -- `ConductMixturePair` below.
+//   * neither end owned: a solid or liquid pair (a pond cell with its neighbour, or with the
+//     floor) conducts exactly as the vanilla pair does; anything gaseous or empty stays
+//     refused, because vanilla gas in a promoted room is the frozen layer the other gas
+//     kernels refuse too.
+// At 0 every such pair is refused, as in earlier builds. A world with no promoted
+// room never reaches any of it.
+//
+// `rooms` is mutable for one reason: a mixture cell whose temperature conduction changed is
+// woken (`gas::WakeMixtureCell`), as `kModifyMixtureCellEnergy` wakes one, because its
+// pressure moved. The sweep reads no sleep state, so waking inside it changes no pair.
 inline void StepConduction(World* w, const ElementTable& table, size_t ri,
-                           const gas::RoomGraph* rooms = nullptr) {
+                           gas::RoomGraph* rooms = nullptr) {
   ONI_SWEEP(kConduction);
   ONI_CC(substeps);
   const World::PaddedRect& r = w->PaddedRegion(ri);
@@ -518,6 +539,112 @@ inline void StepConduction(World* w, const ElementTable& table, size_t ri,
   // paid once per kernel invocation, and the inner loop below still indexes a plain float
   // array. Null only if the world has not allocated, which cannot be true here.
   const float* thermal_bonus = w->ThermalMassBonusData();
+  const bool mixture_conduction = tun.mixture_conduction != 0;
+
+  // A mixture-owned cell `m` with a non-owned solid or liquid `n`; `ia`/`ib` are the pair in the
+  // sweep's own order, which the conductivity product and the cooler-first exchange both keep.
+  // RETURNS whether heat moved, as `conduct` does.
+  //
+  // M's side is its mixture: the shared temperature is the PhaseEntry's (in `start` like every
+  // cell's, so the quiet-tile test above already covers it), the heat capacity is every slot's
+  // m*c plus the PhaseEntry's own if it holds phased mass (the capacity `kModifyMixtureCellEnergy`
+  // prices over), and the conductivity and the surface-area multiplier toward N's phase are the
+  // MASS-FRACTION-WEIGHTED means of its species' element values (by choice;
+  // Stationeers' `HeatSink.HeatExchange` prices a gas-to-body exchange by pressure,
+  // `Atmosphere.HeatExchangeRatio`, not by composition). A one-species cell therefore conducts
+  // exactly as the same cell unpromoted: m*k/m and m*s/m are exact in double for float inputs,
+  // and the capacity is the same float product `HeatCapacity` forms. N's multiplier is taken
+  // against gas, the phase the mixture is. Then Klei's own pair: the 1 K dead zone, insulation,
+  // `ExchangeTemperatures` with its quarter and equilibrium clamps, and the [lo, hi] clamp.
+  //
+  // THE LEDGER. The grid ledger holds PhaseEntry energy only, so heat that crosses between N and
+  // M's mixture crosses its boundary, and is booked as `emittedenergy` signed by what the grid
+  // side gained -- the boundary `MixPair`'s settle (gas_mixture.h) and
+  // `BlendGasTemperatureIntoCell` already book there. The [lo, hi] clamp books into
+  // `conduction_clamp` with `HeatCapacity`, the grid's share, as the vanilla pair does; the
+  // mixture's share of a clamp is outside the grid and an exchange that never crosses
+  // equilibrium cannot carry an in-range cell out of range.
+  auto conduct_mixture = [&](size_t m, size_t n, size_t ia, size_t ib) -> bool {
+    const float delta = start[ia] - start[ib];
+    if (delta > -min_delta && delta < min_delta) { ONI_CC(deadzone); return false; }
+    PhaseEntry& pm = cells[m];
+    PhaseEntry& pn = cells[n];
+    const uint8_t n_phase = table.Phase(pn.element);
+    if (n_phase != kStateSolid && n_phase != kStateLiquid) return false;
+    if (pn.mass <= 0.0f) { ONI_CC(vacuum); return false; }
+
+    float hc_m = 0.0f;
+    double kg_sum = 0.0, k_sum = 0.0, s_sum = 0.0;
+    const uint8_t mask = w->GasOccupiedMask(m);
+    for (int s = 0; s < gas::kMaxSpeciesPerCell; ++s) {
+      if (!(mask & (1u << s))) continue;
+      const float kg = w->GasMass(m, s);
+      if (!(kg > 0.0f)) continue;
+      const Element& e = table.At(w->GasSpecies(m, s));
+      hc_m += kg * e.specificHeatCapacity;
+      kg_sum += kg;
+      k_sum += static_cast<double>(kg) * e.thermalConductivity;
+      s_sum += static_cast<double>(kg) * SurfaceAreaMultiplier(e, n_phase);
+    }
+    if (table.Phase(pm.element) != kStateVacuum && pm.mass > 0.0f) {
+      const Element& e = table.At(pm.element);
+      hc_m += HeatCapacity(table, pm);
+      kg_sum += pm.mass;
+      k_sum += static_cast<double>(pm.mass) * e.thermalConductivity;
+      s_sum += static_cast<double>(pm.mass) * SurfaceAreaMultiplier(e, n_phase);
+    }
+    if (!(kg_sum > 0.0) || !(hc_m > 0.0f)) { ONI_CC(vacuum); return false; }
+    const float k_m = static_cast<float>(k_sum / kg_sum);
+    const float s_m = static_cast<float>(s_sum / kg_sum);
+    const Element& en = table.At(pn.element);
+    const float k_n = en.thermalConductivity;
+    const float s_n = SurfaceAreaMultiplier(en, kStateGas);
+
+    // `PairConductivityUncached` / `PairConductivityInsulated` with the mixture's values in
+    // place of an element's, in the same operand order.
+    const bool m_first = (m == ia);
+    const float ka = m_first ? k_m : k_n, kb = m_first ? k_n : k_m;
+    const float sa = m_first ? s_m : s_n, sb = m_first ? s_n : s_m;
+    if (ka <= 0.0f || kb <= 0.0f) { ONI_CC(no_k); return false; }
+    const uint8_t ia_ins = insulation[ia], ib_ins = insulation[ib];
+    const float k = (ia_ins == 255 && ib_ins == 255)
+                        ? std::exp(0.5f * (std::log(kb) + std::log(ka))) * (sb * sa)
+                        : std::min(InsulationFactor(ia_ins) * ka, InsulationFactor(ib_ins) * kb) *
+                              (sb * sa);
+    if (!(k > 0.0f)) { ONI_CC(no_k); return false; }
+
+    const float c_m = hc_m + thermal_bonus[m];
+    const float c_n = HeatCapacity(table, pn) + thermal_bonus[n];
+    const float ca = m_first ? c_m : c_n, cb = m_first ? c_n : c_m;
+    ONI_CC(writes);
+    PhaseEntry& a = cells[ia];
+    PhaseEntry& b = cells[ib];
+    const bool a_hot = delta > 0.0f;
+    const PairExchange x =
+        a_hot ? ExchangeTemperatures(start[ib], cb, start[ia], ca, k, dt)
+              : ExchangeTemperatures(start[ia], ca, start[ib], cb, k, dt);
+    const float new_a = a_hot ? x.hot : x.cold;
+    const float new_b = a_hot ? x.cold : x.hot;
+    a.temperature = new_a - start[ia] + a.temperature;
+    b.temperature = new_b - start[ib] + b.temperature;
+    const float new_m = m_first ? new_a : new_b, new_n = m_first ? new_b : new_a;
+    w->NoteEmittedEnergy(
+        static_cast<double>(HeatCapacity(table, pn)) *
+            (static_cast<double>(new_n) - static_cast<double>(start[n])) +
+        static_cast<double>(HeatCapacity(table, pm)) *
+            (static_cast<double>(new_m) - static_cast<double>(start[m])));
+    for (PhaseEntry* p : {&pm, &pn}) {
+      if (p->temperature < clamp_lo || p->temperature > clamp_hi) {
+        const float clamped = std::max(clamp_lo, std::min(clamp_hi, p->temperature));
+        w->NoteConductionClamp(static_cast<double>(HeatCapacity(table, *p)) *
+                               (static_cast<double>(clamped) -
+                                static_cast<double>(p->temperature)));
+        p->temperature = clamped;
+      }
+    }
+    gas::WakeMixtureCell(*w, rooms, m);
+    return true;
+  };
 
   // RETURNS whether this pair moved any heat, so the caller can count the DRIVING CELL as
   // active exactly once however many of its two pairs transferred. Counting inside here
@@ -537,10 +664,22 @@ inline void StepConduction(World* w, const ElementTable& table, size_t ri,
     // rejection speed. `rooms == nullptr` (the default, every existing call site) short-circuits
     // before either `room_of` lookup, so a world that never promotes anything pays one pointer
     // compare here and nothing else.
+    //
+    // Inside the gate, the classification in the comment on this function. A solid or
+    // liquid pair neither end of which the mixture holds falls through to the vanilla pair
+    // below, unchanged.
     if (rooms != nullptr &&
         ((ia < rooms->room_of.size() && gas::IsRoomOwned(*rooms, rooms->room_of[ia])) ||
          (ib < rooms->room_of.size() && gas::IsRoomOwned(*rooms, rooms->room_of[ib])))) {
-      return false;
+      if (!mixture_conduction) return false;
+      const bool own_a = gas::IsMixtureOwnedCell(*w, rooms, ia);
+      const bool own_b = gas::IsMixtureOwnedCell(*w, rooms, ib);
+      if (own_a && own_b) return false;
+      if (own_a) return conduct_mixture(ia, ib, ia, ib);
+      if (own_b) return conduct_mixture(ib, ia, ia, ib);
+      if (!gas::HoldsCondensedMass(*w, table, ia) || !gas::HoldsCondensedMass(*w, table, ib)) {
+        return false;
+      }
     }
     // The dead-zone test goes first because it is the cheapest and by far the most
     // selective: it reads two floats out of `start` and rejects most pairs in a world that
@@ -1035,11 +1174,20 @@ struct PhaseRules {
 // `CellAccessor::ClearDisease`, and `CellSOA::ClearDisease` is the
 // same four stores. All four disease fields, including the two the sim owns rather than the
 // save.
-inline void ClearCellDisease(World* w, size_t cell) {
+//
+// Under ext::kSetMultiDiseasePolicy, "this cell has no disease" has to mean all of them (class 2
+// of the slot audit in `disease.h`), or the next normalisation promotes a survivor back into
+// slot 0 and the clear reads as a no-op to every vanilla reader. `ClearExtraDiseaseSlots`
+// returns on its first test with the policy off.
+inline void ClearCellDiseaseSlot0(World* w, size_t cell) {
   w->MutableDiseaseIdx(cell) = 0xFF;
   w->MutableDisease(cell) = SaveDisease{};
   w->MutableDiseaseInfest(cell) = 0;
   w->MutableDiseaseAccum(cell) = 0.0f;
+}
+inline void ClearCellDisease(World* w, size_t cell) {
+  ClearCellDiseaseSlot0(w, cell);
+  ClearExtraDiseaseSlots(w, cell);
 }
 
 // `CellSOA::ModifyDiseaseCount`: add `delta` to the cell's germ count and, once
@@ -1047,65 +1195,32 @@ inline void ClearCellDisease(World* w, size_t cell) {
 // holding fewer than one germ is cleared whatever was added.
 inline void ModifyCellDiseaseCount(World* w, size_t cell, int32_t delta) {
   w->MutableDisease(cell).count += delta;
-  if (w->Disease()[cell].count < 1) ClearCellDisease(w, cell);
+  // Slot 0 only. The cell keeps its contents and one disease ran out in it, which is class 1
+  // of the slot audit (`disease.h`): the ageing pass promotes the next disease into slot 0.
+  if (w->Disease()[cell].count < 1) ClearCellDiseaseSlot0(w, cell);
 }
 
-// One cell's transition test, which is Klei's `DoStateTransition`.
-//
-// This is a free function rather than the body of the loop below because the loop is not
-// its only caller: `BuildingHeatExchange::Update` calls `DoStateTransition` on every cell
-// it has just changed the temperature of, in the same substep and before any other kernel
-// sees the cell. See `sim/buildings.h`.
-//
-// `x`, `y` are padded coordinates. Returns true if the cell changed element.
-// `out_previous`, when given, receives the element the cell held BEFORE a transition -- and
-// only when this returns true. It exists so that `StepStateChange` can classify a transition
-// without loading the cell itself first: this function already computes the value as
-// `was_element` below, and a caller that re-read it would pay a load per cell in the sim's
-// hottest small kernel to learn something the callee already knows. Defaulted, so the direct
-// `buildings.h` caller is untouched.
-//
-// `visible` and `debug_editing` are for the two rules that hand the whole cell to the game,
-// the small freeze and the condensation drop: the game has to be able to see the cell to take
-// it, and a null mask sees nothing, as Klei's zeroed buffers do. `falling` is the condensation
-// drop's list; null (bench, the tests) never drops.
 inline void ClearCell(World* w, const ElementTable& table, size_t cell, int32_t payload_reason);
 
-inline bool TransitionCell(World* w, const ElementTable& table, int32_t x, int32_t y,
-                           std::vector<StateChangeOre>* ores,
-                           PhaseRules rules = PhaseRules{},
-                           uint16_t* out_previous = nullptr,
-                           const uint8_t* visible = nullptr, bool debug_editing = false,
-                           std::vector<SpawnFallingLiquidInfo>* falling = nullptr) {
-  const int32_t pw = w->PaddedWidth();
-  const size_t i = static_cast<size_t>(y) * pw + x;
-  PhaseEntry& c = w->Phases()[i];
-  if (c.mass <= 0.0f) return false;
-  const Element& e = table.At(c.element);
+// The rare half of `TransitionCell`: everything after it has found a target. Out of line so
+// that the half every cell runs stays small enough to inline into `StepStateChange` in every
+// build. The extra-germ hand-offs added here and the whole function grew from
+// 0xfa0 to 0x1a00 bytes; GCC then stopped inlining it into bench.exe's `StepStateChange`
+// (still inlining it into the DLL's), and bench timed an out-of-line call per cell, +0.40 ms
+// a substep, that the DLL did not pay. Splitting here makes both builds the same shape. The
+// arithmetic is the same statements in the same order, so the results are bit-identical.
+#if defined(__GNUC__)
+#define ONI_TRANSITION_COLD __attribute__((noinline, cold))
+#else
+#define ONI_TRANSITION_COLD
+#endif
 
-  uint16_t target = kNoElement;
-  float new_temperature = c.temperature;
-  int32_t ore_id = 0;
-  float ore_share = 0.0f;
-  bool cooling = false;
-  if (c.temperature > e.highTemp + rules.margin &&
-      e.highTempTransitionIdx != kNoElement &&
-      BoilingAllowed(*w, table, c, x, y, e.highTempTransitionIdx, rules.boiling)) {
-    target = e.highTempTransitionIdx;
-    new_temperature = c.temperature - rules.overshoot;
-    ore_id = e.highTempTransitionOreID;
-    ore_share = e.highTempTransitionOreMassConversion;
-  } else if (c.temperature < e.lowTemp - rules.margin &&
-             e.lowTempTransitionIdx != kNoElement &&
-             CondensationAllowed(table, c, e.lowTempTransitionIdx, rules.condensation)) {
-    target = e.lowTempTransitionIdx;
-    new_temperature = c.temperature + rules.overshoot;
-    cooling = true;
-    ore_id = e.lowTempTransitionOreID;
-    ore_share = e.lowTempTransitionOreMassConversion;
-  }
-  if (target == kNoElement || static_cast<int32_t>(target) >= table.Count()) return false;
-
+ONI_TRANSITION_COLD inline bool TransitionCellApply(
+    World* w, const ElementTable& table, int32_t x, int32_t y, size_t i, int32_t pw,
+    PhaseEntry& c, uint16_t target, float new_temperature, int32_t ore_id, float ore_share,
+    bool cooling, std::vector<StateChangeOre>* ores, const PhaseRules& rules,
+    uint16_t* out_previous, const uint8_t* visible, bool debug_editing,
+    std::vector<SpawnFallingLiquidInfo>* falling) {
   // This is the single choke point every natural phase
   // transition in the sim goes through -- both StepStateChange's per-tick sweep and
   // BuildingHeatExchange::Update's direct per-cell call (see this function's own file
@@ -1135,14 +1250,23 @@ inline bool TransitionCell(World* w, const ElementTable& table, int32_t x, int32
     const float ore_mass = ore_share * c.mass;
     const int32_t ore_germs =
         static_cast<int32_t>(static_cast<float>(w->Disease()[i].count) * ore_share);
+    // ext::kSetMultiDiseasePolicy: the same share of the cell's other diseases, handed off
+    // beside the record that carries slot 0's (`HandOffExtraGerms`, disease.h).
+    ExtraGerms ore_extra;
+    LoadExtraGermsLive(*w, i, &ore_extra);
+    int32_t ore_extra_share[ext::kDiseaseSlots - 1];
+    ShareExtraGerms(ore_extra, ore_share, ore_extra_share);
     if (ores) {
       // The ore is announced at the *unpadded* game cell, because every event in
       // GameDataUpdate is indexed the way the game indexes cells, not the way storage
       // is laid out.
       ores->push_back({(y - 1) * w->GameWidth() + (x - 1), table.IndexOfHash(ore_id),
                        ore_mass, new_temperature, w->DiseaseIdx(i), ore_germs});
+      HandOffExtraGerms(w, ext::kExtraDiseaseHandedOffOre, (y - 1) * w->GameWidth() + (x - 1),
+                        ore_extra, ore_extra_share);
     }
     ModifyCellDiseaseCount(w, i, -ore_germs);
+    PayExtraGerms(w, i, ore_extra, ore_extra_share);
     const double ore_before = GridCellEnergy(*w, table, i);
     c.mass -= ore_mass;
     // Charged whether or not `ores` was supplied: the cell loses the mass either way, and a
@@ -1177,6 +1301,13 @@ inline bool TransitionCell(World* w, const ElementTable& table, int32_t x, int32
         (debug_editing || (visible != nullptr && visible[static_cast<size_t>(game)] != 0))) {
       ores->push_back({game, target, c.mass, c.temperature, w->DiseaseIdx(i),
                        w->Disease()[i].count});
+      {
+        // The whole of every other disease goes with it; `ClearCell` below clears the slots.
+        ExtraGerms whole_extra;
+        LoadExtraGermsLive(*w, i, &whole_extra);
+        HandOffExtraGerms(w, ext::kExtraDiseaseHandedOffOre, game, whole_extra,
+                          whole_extra.count);
+      }
       const double whole_before = GridCellEnergy(*w, table, i);
       w->NoteOre(c.mass);
       c.mass = 0.0f;
@@ -1223,6 +1354,13 @@ inline bool TransitionCell(World* w, const ElementTable& table, int32_t x, int32
       info.temperature = c.temperature;
       info.diseaseCount = w->Disease()[i].count;
       falling->push_back(info);
+      {
+        // The whole of every other disease goes with it; `ClearCell` below clears the slots.
+        ExtraGerms whole_extra;
+        LoadExtraGermsLive(*w, i, &whole_extra);
+        HandOffExtraGerms(w, ext::kExtraDiseaseHandedOffFallingLiquid, game, whole_extra,
+                          whole_extra.count);
+      }
       const double particle = static_cast<double>(c.mass) *
                               static_cast<double>(te.specificHeatCapacity) * c.temperature;
       w->NoteUnstable(c.mass);
@@ -1246,6 +1384,64 @@ inline bool TransitionCell(World* w, const ElementTable& table, int32_t x, int32
     w->MutableRoomsDirty() = true;
   }
   return true;
+}
+
+// One cell's transition test, which is Klei's `DoStateTransition`.
+//
+// This is a free function rather than the body of the loop below because the loop is not
+// its only caller: `BuildingHeatExchange::Update` calls `DoStateTransition` on every cell
+// it has just changed the temperature of, in the same substep and before any other kernel
+// sees the cell. See `sim/buildings.h`.
+//
+// `x`, `y` are padded coordinates. Returns true if the cell changed element.
+// `out_previous`, when given, receives the element the cell held BEFORE a transition -- and
+// only when this returns true. It exists so that `StepStateChange` can classify a transition
+// without loading the cell itself first: this function already computes the value as
+// `was_element` below, and a caller that re-read it would pay a load per cell in the sim's
+// hottest small kernel to learn something the callee already knows. Defaulted, so the direct
+// `buildings.h` caller is untouched.
+//
+// `visible` and `debug_editing` are for the two rules that hand the whole cell to the game,
+// the small freeze and the condensation drop: the game has to be able to see the cell to take
+// it, and a null mask sees nothing, as Klei's zeroed buffers do. `falling` is the condensation
+// drop's list; null (bench, the tests) never drops.
+inline bool TransitionCell(World* w, const ElementTable& table, int32_t x, int32_t y,
+                           std::vector<StateChangeOre>* ores,
+                           PhaseRules rules = PhaseRules{},
+                           uint16_t* out_previous = nullptr,
+                           const uint8_t* visible = nullptr, bool debug_editing = false,
+                           std::vector<SpawnFallingLiquidInfo>* falling = nullptr) {
+  const int32_t pw = w->PaddedWidth();
+  const size_t i = static_cast<size_t>(y) * pw + x;
+  PhaseEntry& c = w->Phases()[i];
+  if (c.mass <= 0.0f) return false;
+  const Element& e = table.At(c.element);
+
+  uint16_t target = kNoElement;
+  float new_temperature = c.temperature;
+  int32_t ore_id = 0;
+  float ore_share = 0.0f;
+  bool cooling = false;
+  if (c.temperature > e.highTemp + rules.margin &&
+      e.highTempTransitionIdx != kNoElement &&
+      BoilingAllowed(*w, table, c, x, y, e.highTempTransitionIdx, rules.boiling)) {
+    target = e.highTempTransitionIdx;
+    new_temperature = c.temperature - rules.overshoot;
+    ore_id = e.highTempTransitionOreID;
+    ore_share = e.highTempTransitionOreMassConversion;
+  } else if (c.temperature < e.lowTemp - rules.margin &&
+             e.lowTempTransitionIdx != kNoElement &&
+             CondensationAllowed(table, c, e.lowTempTransitionIdx, rules.condensation)) {
+    target = e.lowTempTransitionIdx;
+    new_temperature = c.temperature + rules.overshoot;
+    cooling = true;
+    ore_id = e.lowTempTransitionOreID;
+    ore_share = e.lowTempTransitionOreMassConversion;
+  }
+  if (target == kNoElement || static_cast<int32_t>(target) >= table.Count()) return false;
+  return TransitionCellApply(w, table, x, y, i, pw, c, target, new_temperature, ore_id,
+                             ore_share, cooling, ores, rules, out_previous, visible,
+                             debug_editing, falling);
 }
 
 // KLEI'S LOAD-TIME STATE TRANSITION, `DoLoadTimeStateTransition`, gated by the
@@ -1555,6 +1751,28 @@ inline float NextRandom(World* w, float scale) {
   return static_cast<float>((s >> 16) & 0x7FFFu) * scale;
 }
 
+// The promotion gate, for the one gas kernel that did not have it.
+//
+// `StepGasPressure` and `StepGasDisplacement` refuse to move vanilla gas into or out of a
+// promoted room. The two SWAPS below (`DoDensityDisplacement`'s gas branch and `GasShuffle`)
+// did not, and a swap moves a whole PhaseEntry. Found from a Mod 1 breathing test,
+// which drains ONE cell of a promoted room with `kRemoveVanillaMass` and about one run in ten
+// read oxygen back in it: the drained cell is Oxygen at mass 0, `EvaporateWisp` clears it to
+// vacuum, the turn carries on with the captured element (Klei's fall-through), and
+// `GasShuffle` passes its 0.9 gate and trades the cell for a neighbour's full PhaseEntry. A
+// neighbour reached earlier in the sweep can pick the still-Oxygen drained cell the same way.
+// Nothing gated can then undo it, so the cell keeps that oxygen for good. `drainflake`
+// (driver/src/drainflake.cpp) measured 29 of 400 drains before this gate and is the test for it.
+//
+// Either cell being in a promoted room refuses the swap, the same rule `StepGasDisplacement`
+// applies to its three cells. `rooms == nullptr` (every world that never activated volume
+// fractions, and every offline caller that passes none) is the unchanged kernel: no draw is
+// added, removed or reordered.
+inline bool InPromotedRoom(const gas::RoomGraph* rooms, size_t cell) {
+  return rooms != nullptr && cell < rooms->room_of.size() &&
+         gas::IsRoomOwned(*rooms, rooms->room_of[cell]);
+}
+
 // `DoDensityDisplacement`. The draw happens only when the cell below has the
 // **same state byte** — the whole byte, so Unstable counts — which is what made a fit
 // assuming a fixed number of draws per cell fail. Probability 0.99 from the gas branch and
@@ -1587,6 +1805,10 @@ inline void SwapCells(World* w, size_t a, size_t b) {
   cells[b] = pa;
   // Layer C: a liquid payload is the liquid's, so it goes where the liquid goes.
   w->PayloadSwap(a, b);
+  // Odour, and for the same reason: a gas-carried amount goes where its gas goes --
+  // including the gas a falling liquid or a denser gas trades places with. (`StepGasDisplacement`
+  // does not swap; it has its own two moves.)
+  w->GasPayloadSwap(a, b);
   const uint8_t di = w->DiseaseIdx(a);
   w->MutableDiseaseIdx(a) = w->DiseaseIdx(b);
   w->MutableDiseaseIdx(b) = di;
@@ -1599,13 +1821,21 @@ inline void SwapCells(World* w, size_t a, size_t b) {
   const float acc = w->MutableDiseaseAccum(a);
   w->MutableDiseaseAccum(a) = w->MutableDiseaseAccum(b);
   w->MutableDiseaseAccum(b) = acc;
+  // Class 2 of the slot audit in `disease.h`: slot 0 swapping alone would leave every other
+  // disease in the cell the gas just left, and the ageing pass would then promote it into
+  // slot 0 -- a disease that stayed behind while its matter moved. Nothing under the policy.
+  SwapExtraDiseaseSlots(w, a, b);
   w->MarkProjectDirty(a);
   w->MarkProjectDirty(b);
 }
 
 inline bool DoDensityDisplacement(World* w, const ElementTable& table, size_t cell,
                                   size_t below, float probability, uint16_t src_element,
-                                  const Tunables& tun) {
+                                  const Tunables& tun,
+                                  const gas::RoomGraph* rooms = nullptr) {
+  // Promotion gate (`InPromotedRoom`). Only the gas branch passes `rooms`; the liquid branch
+  // keeps the liquid kernels' own rule (`gas::IsMixtureOwnedCell`) and is not touched here.
+  if (InPromotedRoom(rooms, cell) || InPromotedRoom(rooms, below)) return false;
   std::vector<PhaseEntry>& cells = w->Phases();
   const Element& e = table.At(src_element);
   const Element& b = table.At(cells[below].element);
@@ -1738,7 +1968,11 @@ inline void EvaporateWisp(World* w, const ElementTable& table, size_t cell, int3
 // be strictly heavier by molar mass — which is the whole reason two cells of the same gas
 // never density-sort.
 inline void GasShuffle(World* w, const ElementTable& table, size_t cell, int32_t dir,
-                       int32_t pw, uint16_t src_element, const Tunables& tun) {
+                       int32_t pw, uint16_t src_element, const Tunables& tun,
+                       const gas::RoomGraph* rooms = nullptr) {
+  // Promotion gate (`InPromotedRoom`): a cell of a promoted room neither shuffles nor is
+  // shuffled with. Ahead of the gate draw, so a promoted cell spends nothing from the stream.
+  if (InPromotedRoom(rooms, cell)) return;
   if (NextRandom(w, tun.random_scale) <= tun.gas_shuffle_skip_gate) return;
   std::vector<PhaseEntry>& cells = w->Phases();
   // The captured element, for the same reason `DoDensityDisplacement` takes one.
@@ -1751,6 +1985,7 @@ inline void GasShuffle(World* w, const ElementTable& table, size_t cell, int32_t
   bool have = false;
   for (int k = 0; k < 3; ++k) {
     const size_t n = static_cast<size_t>(static_cast<ptrdiff_t>(cell) + offsets[k]);
+    if (InPromotedRoom(rooms, n)) continue;
     const float t = cells[n].temperature;
     if (t > best) continue;
     if (NextRandom(w, tun.random_scale) <= tun.gas_shuffle_candidate_coin) continue;
@@ -1783,6 +2018,10 @@ inline void ClearCell(World* w, const ElementTable& table, size_t cell,
   // Layer C. A caller that means the liquid to go somewhere moves the payload first; whatever is
   // still here when the cell is cleared left the grid with it.
   w->PayloadRelease(cell, 1.0f, cells[cell].temperature, payload_reason);
+  // Odour, the same rule for a gas-carried amount minus the record: whatever is still
+  // here is dropped, so a cell cleared and refilled within one substep does not hand the old
+  // gas's odour to the new one before `StepPayloadMixing`'s scrub would have caught it.
+  w->GasPayloadDrop(cell);
   // Most callers reach here having already moved the cell's mass somewhere, so this charges
   // nothing. The ones that do not are the point: `cleared` is where a deletion nobody
   // thought of shows up, instead of quietly becoming drift with no name on it.
@@ -1814,6 +2053,10 @@ inline void ClearCell(World* w, const ElementTable& table, size_t cell,
   // hand a fraction of a germ to whatever moves in next.
   w->MutableDiseaseInfest(cell) = 0;
   w->MutableDiseaseAccum(cell) = 0.0f;
+  // Class 2 of the slot audit in `disease.h`. A cleared cell holds nothing, and leaving the
+  // other slots standing would have the ageing pass promote one of them back into slot 0 --
+  // germs surviving an evaporation in a cell that is now vacuum.
+  ClearExtraDiseaseSlots(w, cell);
 }
 
 // `Evaporate` is `ClearCell` plus one unconditional `ChangeSubstance`.
@@ -1955,6 +2198,10 @@ inline bool DisplaceGas(World* w, const ElementTable& table, size_t dst, uint16_
   // mass, gated above), so this is the merge branch, never the clear one.
   if (diseases != nullptr && w->DiseaseActive()) {
     AddDiseaseToCell(w, *diseases, target, w->DiseaseIdx(dst), w->Disease()[dst].count);
+    // And every other disease it holds, whole; the clear below empties its slots.
+    ExtraGerms moving_extra;
+    LoadExtraGermsLive(*w, dst, &moving_extra);
+    DeliverExtraGerms(w, *diseases, target, moving_extra, moving_extra.count);
   }
   onward.element = moving.element;
   // Debit the source with what actually arrived before blanking it. `ClearCell` would zero
@@ -1967,6 +2214,9 @@ inline bool DisplaceGas(World* w, const ElementTable& table, size_t dst, uint16_
   // source is a real deletion and belongs to `cleared`, which `ClearCell` charges itself.
   w->NoteDisplaced(GridCellEnergy(*w, table, target) + GridCellEnergy(*w, table, dst) -
                    pair_before);
+  // Odour: the gas is shoved aside whole, so what it carries goes whole -- before the
+  // clear below, which would otherwise drop it.
+  w->GasPayloadMove(dst, target, 1.0f);
   ClearCell(w, table, dst);
   w->TouchSubstance(target);
   w->TouchSubstance(dst);
@@ -2050,10 +2300,18 @@ inline bool SpawnFallingLiquid(World* w, const ElementTable& table,
 // Neither branch conserves energy, both for Klei's reasons: the 5 kg changes specific heat
 // as it melts, and the refusal branch spends nothing of the gas's heat at all. The ledger
 // charges the difference to `phase_change`, and the particle that leaves to `unstable`.
-inline bool DoPartialMelt(World* w, const ElementTable& table, size_t gas, size_t solid,
-                          uint16_t rotation, std::vector<SpawnFallingLiquidInfo>* falling,
-                          const uint8_t* visible, bool debug_editing, const Tunables& tun,
-                          const DiseaseTable* diseases = nullptr) {
+//
+// Split in two, the `TransitionCellApply` shape: `DoPartialMelt` below is the inline first
+// three rejects, and this is the whole function, out of line and cold. Unsplit, the function
+// was 0x860 bytes out of line in both bench.exe and the DLL, and every refused call -- up to
+// four per eligible gas cell, every substep, and on a world with nothing to melt that is all
+// of them -- paid its prologue (8 registers pushed, 8 XMM spilled, a 0x158-byte frame) before
+// its first test: +0.44 ms a substep on bench's asteroid. The body still makes the three tests itself, in the same order,
+// so the statements and the results are exactly what they were.
+ONI_TRANSITION_COLD inline bool DoPartialMeltApply(
+    World* w, const ElementTable& table, size_t gas, size_t solid, uint16_t rotation,
+    std::vector<SpawnFallingLiquidInfo>* falling, const uint8_t* visible, bool debug_editing,
+    const Tunables& tun, const DiseaseTable* diseases) {
   std::vector<PhaseEntry>& cells = w->Phases();
   const std::vector<uint8_t>& props = w->Properties();
   const Element& s = table.At(cells[solid].element);
@@ -2077,6 +2335,10 @@ inline bool DoPartialMelt(World* w, const ElementTable& table, size_t gas, size_
   const float cooled = (gas_c * t_gas - needed) / gas_c;
   const int32_t germs = static_cast<int32_t>((tun.partial_melt_kg / cells[solid].mass) *
                                              static_cast<float>(w->Disease()[solid].count));
+  ExtraGerms melt_extra;
+  LoadExtraGermsLive(*w, solid, &melt_extra);
+  int32_t melt_extra_share[ext::kDiseaseSlots - 1];
+  ShareExtraGerms(melt_extra, tun.partial_melt_kg / cells[solid].mass, melt_extra_share);
 
   const double before = GridCellEnergy(*w, table, gas) + GridCellEnergy(*w, table, solid);
   if (SpawnFallingLiquid(w, table, falling, visible, debug_editing, gas, liquid,
@@ -2084,6 +2346,12 @@ inline bool DoPartialMelt(World* w, const ElementTable& table, size_t gas, size_
     cells[gas].temperature = cooled;
     cells[solid].mass -= tun.partial_melt_kg;
     w->MutableDisease(solid).count -= germs;
+    // ext::kSetMultiDiseasePolicy: the solid's other diseases pay the same share, which leaves
+    // with the particle (`HandOffExtraGerms`, disease.h). On the refusal branch below the
+    // solid keeps them, as it keeps slot 0's.
+    HandOffExtraGerms(w, ext::kExtraDiseaseHandedOffFallingLiquid, w->GameIndex(gas), melt_extra,
+                      melt_extra_share);
+    PayExtraGerms(w, solid, melt_extra, melt_extra_share);
     // What left the grid, priced the way the game will hold it: 5 kg of the liquid.
     const double particle = static_cast<double>(tun.partial_melt_kg) *
                             static_cast<double>(l.specificHeatCapacity) * melt_t;
@@ -2112,6 +2380,21 @@ inline bool DoPartialMelt(World* w, const ElementTable& table, size_t gas, size_
   }
   w->TouchSubstance(gas);
   return true;
+}
+
+// The rejects every refused call takes, inline: the gas side is gas or vacuum, the neighbour is
+// solid, and the solid holds more than `partial_melt_kg`. The same three tests, in the same
+// order, that open `DoPartialMeltApply`; only what passes all three pays the call.
+inline bool DoPartialMelt(World* w, const ElementTable& table, size_t gas, size_t solid,
+                          uint16_t rotation, std::vector<SpawnFallingLiquidInfo>* falling,
+                          const uint8_t* visible, bool debug_editing, const Tunables& tun,
+                          const DiseaseTable* diseases = nullptr) {
+  const std::vector<PhaseEntry>& cells = w->Phases();
+  if ((table.At(cells[gas].element).state & kStateMask) > kStateGas) return false;
+  if ((table.At(cells[solid].element).state & kStateMask) != kStateSolid) return false;
+  if (tun.partial_melt_kg >= cells[solid].mass) return false;
+  return DoPartialMeltApply(w, table, gas, solid, rotation, falling, visible, debug_editing,
+                            tun, diseases);
 }
 
 // `DoSublimation`, driven by the free cell. Bails without drawing unless the
@@ -2201,6 +2484,10 @@ inline bool DoSublimation(World* w, const ElementTable& table, size_t cell, int3
     // cannot be measured across the whole block: the `DisplaceGas` below empties that cell
     // into a neighbour first, and that is a transfer, not a loss.
     float gained = 0.0f;
+    // ext::kSetMultiDiseasePolicy: which of the two exits below ran, because only one of them
+    // hands the free cell a disease and the extra slots have to follow slot 0 either way.
+    bool disease_delivered = false;
+    bool disease_merged = false;
 
     if (cell_element0 == src.sublimateIndex) {
       // The free cell already holds this gas, so the transfer is an ordinary add and the
@@ -2221,6 +2508,7 @@ inline bool DoSublimation(World* w, const ElementTable& table, size_t cell, int3
       AddMassAndUpdateTemperature(&cells[cell], arriving, s.temperature);
       if (diseases != nullptr && cells[cell].mass > 0.0f) {
         AddDiseaseToCell(w, *diseases, cell, w->DiseaseIdx(n), disease_share);
+        disease_merged = true;
       }
       gained = cells[cell].mass - dst_before;
       w->NoteSublimatedEnergy(GridCellEnergy(*w, table, cell) - dst_energy_before);
@@ -2255,6 +2543,7 @@ inline bool DoSublimation(World* w, const ElementTable& table, size_t cell, int3
           w->MutableDisease(cell).diseaseHash =
               w->DiseaseIdx(n) == 0xFF ? 0 : diseases->HashOf(w->DiseaseIdx(n));
         }
+        disease_delivered = true;
         // On the free cell that took the sublimate.
         w->TouchSubstance(cell);
         did = true;
@@ -2274,8 +2563,28 @@ inline bool DoSublimation(World* w, const ElementTable& table, size_t cell, int3
     // four fields, the germ type included (this used to zero the count and hash and
     // leave the type behind).
     ModifyCellDiseaseCount(w, n, -disease_share);
-    // The game also accumulates the removed mass per cell here. Nothing this sim
-    // publishes reads it.
+    // ext::kSetMultiDiseasePolicy. The same share of every other disease in the
+    // solid, and the same destination. The delivery clears the free cell's extra slots first,
+    // which is the class-2 half of this: the write above replaces that cell's dominant disease
+    // outright, so leaving its minor ones standing would make the survivors of a cell that no
+    // longer exists into the dominant disease of the one that replaced it. Both calls return on
+    // their first test with the policy off. `ModifyCellDiseaseCount` above clears slot 0 only,
+    // so the extras are still there to be copied and drained.
+    {
+      const float dfrac = held > 0.0f ? taken / held : 0.0f;
+      if (disease_delivered) CopyExtraDiseaseSlotsScaled(w, n, cell, dfrac);
+      // The merge path merges slot 0's share into the cell, so the extras merge too.
+      if (disease_merged) {
+        ExtraGerms subl_extra;
+        LoadExtraGermsLive(*w, n, &subl_extra);
+        int32_t subl_extra_share[ext::kDiseaseSlots - 1];
+        ShareExtraGerms(subl_extra, dfrac, subl_extra_share);
+        DeliverExtraGerms(w, *diseases, cell, subl_extra, subl_extra_share);
+      }
+      DrainExtraDiseaseSlots(w, n, dfrac);
+    }
+    // The game's library also accumulates the removed mass per cell here; nothing
+    // published reads it.
     // Under 1e-9 kg the solid is `Evaporate`d, which announces it a second
     // time in the same call.
     if (1e-9f >= s.mass) Evaporate(w, table, n);
@@ -2378,6 +2687,16 @@ inline void OffGasTransfer(World* w, const ElementTable& table, const Element& s
   cells[to].temperature = t;
   cells[to].mass = m_dst + arriving;
   ModifyCellDiseaseCount(w, to, germs);
+  // ext::kSetMultiDiseasePolicy: the same share of the source's other diseases, merged into
+  // `to` after its slot 0 is settled. In place, the cell keeps them.
+  if (carry && !same_cell && diseases != nullptr && from_before > 0.0f) {
+    ExtraGerms off_extra;
+    LoadExtraGermsLive(*w, from, &off_extra);
+    int32_t off_extra_share[ext::kDiseaseSlots - 1];
+    ShareExtraGerms(off_extra, amount / from_before, off_extra_share);
+    DeliverExtraGerms(w, *diseases, to, off_extra, off_extra_share);
+    PayExtraGerms(w, from, off_extra, off_extra_share);
+  }
   // The efficiency loss. `debited` has to be read before the overwrite above, because on
   // the in-place path `from` and `to` are the same cell and that overwrite has already
   // charged the residual to `cleared`.
@@ -2587,6 +2906,9 @@ inline void UnstableCheckBasic(World* w, const ElementTable& table, size_t cell,
   cells[cell].temperature = 0.0f;
   w->MutableDiseaseIdx(cell) = 0xFF;
   w->MutableDisease(cell) = SaveDisease{};
+  // Class 2 of the slot audit in `disease.h`: the contents left the grid as a falling
+  // particle, so every disease in them left with it.
+  ClearExtraDiseaseSlots(w, cell);
   w->TouchSubstance(cell);
 }
 
@@ -2694,7 +3016,8 @@ inline void StepPostProcess(World* w, const ElementTable& table, uint16_t rotati
                             const uint8_t* visible = nullptr, bool debug_editing = false,
                             std::vector<WorldDamageInfo>* damage = nullptr,
                             OverfullDisplace overfull = {},
-                            const DiseaseTable* diseases = nullptr) {
+                            const DiseaseTable* diseases = nullptr,
+                            const gas::RoomGraph* rooms = nullptr) {
   ONI_SWEEP(kPostProcess);
   const World::PaddedRect& r = w->PaddedRegionInclusive(ri);
   const int32_t pw = w->PaddedWidth();
@@ -2741,7 +3064,7 @@ inline void StepPostProcess(World* w, const ElementTable& table, uint16_t rotati
             const size_t below = i - static_cast<size_t>(pw);
             const bool consumed = DoDensityDisplacement(w, table, i, below,
                                                         tun.gas_displacement_probability,
-                                                        src_element, tun);
+                                                        src_element, tun, rooms);
             // Then the four `DoPartialMelt` calls, on the cell below, left, right and above,
             // stopping at the first that melts. None of them draws, but one that melts skips
             // the shuffle and with it the shuffle's draws. A liquid-impermeable gas cell
@@ -2757,7 +3080,7 @@ inline void StepPostProcess(World* w, const ElementTable& table, uint16_t rotati
                                  tun, diseases) ||
                    DoPartialMelt(w, table, i, i + static_cast<size_t>(pw), rotation, falling,
                                  visible, debug_editing, tun, diseases));
-              if (!melted) GasShuffle(w, table, i, dir, pw, src_element, tun);
+              if (!melted) GasShuffle(w, table, i, dir, pw, src_element, tun, rooms);
             }
             DoSublimation(w, table, i, pw, rotation, false, tun, diseases);
             break;
@@ -2790,7 +3113,28 @@ inline void StepPostProcess(World* w, const ElementTable& table, uint16_t rotati
             // not modelled. None of them draws a random number, so leaving them out keeps the
             // random sequence in step -- but each can end the cell's
             // turn, which skips the off-gas draw below.
-            {
+            //
+            // hydrostatics (tunable `HydrostaticsEnabled`): nothing is packed past maxMass,
+            // so the break law is handed the head instead (`HydroBreakPressure`),
+            // and a surface cell holding overfill for a substep is not mistaken for depth.
+            if (tun.hydrostatics_enabled != 0) {
+              const Element& le = table.At(cells[i].element);
+              const float p = HydroBreakPressure(i, le.maxMass, tun.standard_gravity,
+                                                 tun.liquid_pressure_ratio);
+              if (p > 1.0f) {
+                const ptrdiff_t spw = static_cast<ptrdiff_t>(pw);
+                if (DoPressureBreak(w, table, i, p, -spw, damage, tun) ||
+                    DoPressureBreak(w, table, i, p, -1, damage, tun) ||
+                    DoPressureBreak(w, table, i, p, 1, damage, tun) ||
+                    DoPressureBreak(w, table, i, p, spw, damage, tun)) {
+                  break;
+                }
+              }
+              if (cells[i].mass > le.maxMass && overfull.fn != nullptr &&
+                  overfull.fn(*overfull.cm, i)) {
+                break;
+              }
+            } else {
               const Element& le = table.At(cells[i].element);
               if (cells[i].mass > le.maxMass) {
                 const float p = cells[i].mass / le.maxMass;
@@ -2943,9 +3287,32 @@ inline bool SinksPast(const ElementTable& t, uint16_t above, uint16_t below) {
 // (`gas_mixture.h`/`gas_rooms.h`) is what owns its mass from here on, not this sweep.
 // This is the "vanilla must stop moving mass here" half of promotion. StepConduction,
 // StepGasDisplacement and the element emitters carry the same gate; the liquid kernels use
-// the narrower `IsMixtureOwnedCell` (gas_rooms.h).
-inline void StepGasPressure(World* w, const ElementTable& table, const DiseaseTable& diseases,
-                            int32_t hdir, size_t ri, const gas::RoomGraph* rooms = nullptr) {
+// the narrower `IsMixtureOwnedCell` (gas_rooms.h). VANILLA-REPLACEMENT.md's kernel list is
+// the record of which kernels were gated when.
+// The pair loop's two extra-germ hand-offs, out of line. Reading their
+// gates once a sweep (below) bought back 0.03-0.06 ms of the 0.10-0.14 ms they cost bench's
+// asteroid with the policy off; deleting the two calls bought back all of it, so the rest was
+// their bodies inlined into the loop rather than the gate loads. `TransitionCellApply`'s shape:
+// the loop keeps a test of a local and a call it does not make, and the bodies are the
+// unchanged functions behind a noinline/cold wrapper, so the results are bit-identical.
+ONI_TRANSITION_COLD inline void GasPressurePayloadMove(World* w, size_t src, size_t dst,
+                                                       float fraction) {
+  w->GasPayloadMove(src, dst, fraction);
+}
+
+ONI_TRANSITION_COLD inline void GasPressureExtraDiseaseSlots(
+    World* w, const DiseaseTable& diseases, const std::vector<DiseaseSlotEntry>& snap,
+    size_t src, size_t dst, float fraction) {
+  TransferExtraDiseaseSlots(w, diseases, snap, src, dst, fraction);
+}
+
+// THERMAL GAS (tunable `GasThermalModel`).
+// The body is one template so mode 0 compiles to the same loop it always was: the only
+// difference between the two instantiations is the line that prices `amount`, chosen at compile
+// time, and the dispatch below reads the tunable once per call, outside every loop.
+template <bool kIdealGas>
+inline void StepGasPressureImpl(World* w, const ElementTable& table, const DiseaseTable& diseases,
+                                int32_t hdir, size_t ri, const gas::RoomGraph* rooms) {
   ONI_SWEEP(kGasPressure);
   const World::PaddedRect& r = w->PaddedRegion(ri);
   const int32_t pw = w->PaddedWidth();
@@ -2962,8 +3329,31 @@ inline void StepGasPressure(World* w, const ElementTable& table, const DiseaseTa
   std::vector<PhaseEntry>& start = GasSweepStart();
   RefreshPhaseSnapshot(start, cells, ri, pw, w->PaddedHeight(), r.x0, r.y0, r.x1, r.y1);
   std::vector<DiseaseEntry>& dstart = GasDiseaseSweepStart();
+  std::vector<DiseaseSlotEntry>& dstart_slots = GasDiseaseSweepStartSlots();
+  // Two extra-germ gates, read once here instead of once per moving pair (+0.10-0.14 ms a substep on
+  // bench's asteroid with the policy off). Both are constant for
+  // the whole of this call:
+  //   * `GasPayloadActive()` reads `gas_payload_props_` and each entry's `maybe_nonzero`. The
+  //     list is rebuilt only by `RefreshLiquidPayload` (Allocate, and the transport / mixing /
+  //     decay message handlers); a latch is set only by `Write`, `NoteNonzero`, `LoadBytes` and
+  //     `WriteCellChunk` (message handlers, loads, `StepFields`, the effervescence absorb) and
+  //     cleared only by `Allocate` and `RecountGasPayload` (the frame prologue). Nothing this
+  //     sweep calls reaches any of them -- `PayloadMoveOver` moves values and leaves the latch.
+  //   * `MultiDisease()` is written only by `SetMultiDisease`: the policy message handler and
+  //     the frame prologue.
+  //   Queued messages drain in `RunFrame` before `StepPhysics`, and every unqueued entry point
+  //   waits for the worker first (`WaitIdle`), so no handler runs while a sweep does.
+  // `DiseaseSlotsMaybeUsed()` is NOT hoisted: with the policy on, `AddDiseaseToCell` can set
+  // that latch in the middle of this sweep, so `TransferExtraDiseaseSlots` still reads it live.
+  const bool gas_payload = w->GasPayloadActive();
+  const bool multi_disease = w->MultiDisease();
   if (w->DiseaseActive()) {
     RefreshDiseaseSnapshot(dstart, *w, ri, pw, w->PaddedHeight(), r.x0, r.y0, r.x1, r.y1);
+    // The extra slots at the same instant, for the same reason slot 0 is snapshotted at all.
+    // Sized and skipped on the monotone latch, so a world that has never overflowed into a
+    // second slot pays one branch here and not one byte of copy -- see the gate inside.
+    RefreshDiseaseSlotSnapshot(dstart_slots, *w, ri, pw, w->PaddedHeight(), r.x0, r.y0, r.x1,
+                               r.y1);
   }
 
   // Two region tests, not one, and the difference between them is exactly the world's top
@@ -3027,7 +3417,24 @@ inline void StepGasPressure(World* w, const ElementTable& table, const DiseaseTa
     // The rate belongs to the cell the sweep is on when that cell is a gas, and to the
     // neighbour when it is not -- vacuum has no flow rate to lend.
     const float rate = sc == kStateGas ? rate_c : table.At(en).flow;
-    float amount = rate * (mc - mn);
+    float amount;
+    if constexpr (kIdealGas) {
+      // One element in two 1 m^3 cells: P = (m / M) R T / V, so the pressure difference is
+      // proportional to m_c T_c - m_n T_n. It is turned back into the mass that moves at the
+      // UPWIND cell's temperature, the cell the gas leaves. Equal temperatures, and every pair
+      // with an empty or unheated side, take Klei's expression itself, so an isothermal world
+      // is bit-identical to mode 0 rather than equal to within a rounding.
+      const float tc = start[c].temperature, tn = start[nb].temperature;
+      if (tc == tn || !(tc > 0.0f) || !(tn > 0.0f) || !(mc > 0.0f) || !(mn > 0.0f)) {
+        amount = rate * (mc - mn);
+      } else if (mc * tc >= mn * tn) {
+        amount = rate * (mc - mn * (tn / tc));
+      } else {
+        amount = rate * (mc * (tc / tn) - mn);
+      }
+    } else {
+      amount = rate * (mc - mn);
+    }
     if (amount > mc * pressure_cap) amount = mc * pressure_cap;
     if (amount < mn * -pressure_cap) amount = mn * -pressure_cap;
 
@@ -3089,6 +3496,12 @@ inline void StepGasPressure(World* w, const ElementTable& table, const DiseaseTa
     d.mass = total;
 
     PhaseEntry& s = cells[src];
+    // Odour. A gas-carried amount leaves with the share of the LIVE mass that left, the
+    // rule `PayloadMove` follows for liquid, and not with `frac` below: that one is priced
+    // against the start-of-substep mass because Klei prices germs that way, which is right for a
+    // snapshot-priced count and wrong for an amount that has to follow the gas actually present.
+    // Priced before the decrement, so a move of everything moves exactly everything.
+    if (gas_payload) GasPressurePayloadMove(w, src, dst, moved >= s.mass ? 1.0f : moved / s.mass);
     s.mass = s.mass - moved > 0.0f ? s.mass - moved : 0.0f;
 
     // `UpdatePressure`'s germ transfer.
@@ -3132,8 +3545,19 @@ inline void StepGasPressure(World* w, const ElementTable& table, const DiseaseTa
       frac = frac > 0.0f ? frac : 0.0f;
       const int32_t amount = static_cast<int32_t>(frac * static_cast<float>(src_count));
       AddDiseaseToCell(w, diseases, dst, src_idx, amount);
-      // The *live* count is decremented cumulatively, on every hit, as in the game -- not
-      // overwritten from
+      // ext::kSetMultiDiseasePolicy. The same fraction of every OTHER disease the
+      // source holds, priced against the same start-of-substep snapshot. Vanilla's line above
+      // is untouched and still runs first, so with the policy off -- or on with at most one
+      // disease in the cell -- this call returns on its first test and the arithmetic is bit
+      // for bit what it was. Before this, gas moving out of a cell carried the dominant
+      // disease away and left the rest behind in a cell the germs had no reason to stay in.
+      // The latch is the callee's own first test, repeated here so a policy-on world that
+      // has never overflowed does not make the call either.
+      if (multi_disease && w->DiseaseSlotsMaybeUsed()) {
+        GasPressureExtraDiseaseSlots(w, diseases, dstart_slots, src, dst, frac);
+      }
+      // Klei decrements the *live* count cumulatively (on the live pointer, unconditionally,
+      // every hit) -- not an overwrite from
       // the snapshot constant. With a full drain on hit one this collapses to the same result
       // either way, but a partial-frac transfer (non-vacuum neighbours) needs the true
       // cumulative live value or the second and third hits price against a stale number.
@@ -3215,6 +3639,16 @@ inline void StepGasPressure(World* w, const ElementTable& table, const DiseaseTa
         transfer(c, gc, ec, sc, rate_c, x + hdir, y + 1, -1);
       }
     }
+  }
+}
+
+// The entry point every caller uses. `rooms == nullptr` is the ungated kernel (see above).
+inline void StepGasPressure(World* w, const ElementTable& table, const DiseaseTable& diseases,
+                            int32_t hdir, size_t ri, const gas::RoomGraph* rooms = nullptr) {
+  if (g_tunables.gas_thermal_model != 0) {
+    StepGasPressureImpl<true>(w, table, diseases, hdir, ri, rooms);
+  } else {
+    StepGasPressureImpl<false>(w, table, diseases, hdir, ri, rooms);
   }
 }
 
@@ -3344,11 +3778,18 @@ inline void StepGasDisplacement(World* w, const ElementTable& table, int32_t hdi
     }
     b.mass = total;
     b.element = d.element;
+    // Odour: the destination's gas went into `beyond` whole, so its amount goes too.
+    // Before the source moves in behind it, which is the move below.
+    w->GasPayloadMove(dst, beyond, 1.0f);
     // The disease half of `DoDisplacement`'s `AddMassAndUpdateTemperature`: the destination's
     // live germs, all of them, merged into `beyond`. `total` is positive, since `d.mass` was
     // gated above.
     if (carry_germs) {
       AddDiseaseToCell(w, *diseases, beyond, w->DiseaseIdx(dst), w->Disease()[dst].count);
+      // And every other disease it holds, whole; `ClearCellDisease` below empties its slots.
+      ExtraGerms dst_extra;
+      LoadExtraGermsLive(*w, dst, &dst_extra);
+      DeliverExtraGerms(w, *diseases, beyond, dst_extra, dst_extra.count);
     }
     // `SimData::ClearCell`: Vacuum, no mass, no temperature, and no germs, all
     // four disease fields.
@@ -3364,6 +3805,8 @@ inline void StepGasDisplacement(World* w, const ElementTable& table, int32_t hdi
     d.temperature = start[src].temperature;
     d.element = ec;
     PhaseEntry& s = cells[src];
+    // Odour: the source's share, on the pressure sweep's live-mass rule.
+    w->GasPayloadMove(src, dst, moved >= s.mass ? 1.0f : moved / s.mass);
     s.mass = s.mass - moved > 0.0f ? s.mass - moved : 0.0f;
 
     // The disease slice, the last thing `DoGasPressureDisplacement` does: an eighth of
@@ -3377,6 +3820,17 @@ inline void StepGasDisplacement(World* w, const ElementTable& table, int32_t hdi
       const int32_t germs = static_cast<int32_t>(static_cast<float>(germ_count) * germ_share);
       AddDiseaseToCell(w, *diseases, dst, germ_idx, germs);
       ModifyCellDiseaseCount(w, src, -germs);
+      // The same slice of every other disease, priced against the same START copy.
+      ExtraGerms slice_extra;
+      if (have_dstart) {
+        LoadExtraGermsSnapshot(*w, GasDiseaseSweepStartSlots(), src, &slice_extra);
+      } else {
+        LoadExtraGermsLive(*w, src, &slice_extra);
+      }
+      int32_t slice_extra_share[ext::kDiseaseSlots - 1] = {};
+      ShareExtraGerms(slice_extra, germ_share, slice_extra_share);
+      DeliverExtraGerms(w, *diseases, dst, slice_extra, slice_extra_share);
+      PayExtraGerms(w, src, slice_extra, slice_extra_share);
     }
 
     // And its three twins. **All
@@ -3536,8 +3990,14 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
   if (w->DiseaseActive()) {
     std::vector<DiseaseEntry>& dstart = DiseaseSweepStart();
     RefreshDiseaseSnapshot(dstart, *w, ri, pw, w->PaddedHeight(), r.x0, r.y0, r.x1, r.y1);
+    // ext::kSetMultiDiseasePolicy. The extra slots' half of the same copy, taken at the same
+    // instant so a pair prices every one of its diseases against one consistent snapshot.
+    // A no-op -- and no allocation -- when the policy is off.
+    RefreshDiseaseSlotSnapshot(DiseaseSweepStartSlots(), *w, ri, pw, w->PaddedHeight(), r.x0,
+                               r.y0, r.x1, r.y1);
   } else {
     DiseaseSweepStart().clear();
+    DiseaseSweepStartSlots().clear();
   }
   const std::vector<DiseaseEntry>& dstart = DiseaseSweepStart();
   const bool have_dstart = dstart.size() == w->PaddedCount();
@@ -3632,6 +4092,22 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
         // and the falling-liquid record's alike.
         const uint8_t src_germ_idx = have_dstart ? dstart[src].idx : w->DiseaseIdx(src);
         int32_t src_germs = have_dstart ? dstart[src].count : w->Disease()[src].count;
+        // ext::kSetMultiDiseasePolicy: the same running count for each of the cell's other
+        // diseases, from the same copy, so every slot leaves at slot 0's rate (disease.h,
+        // `ExtraGerms`). Empty with the policy off.
+        ExtraGerms src_extra;
+        if (!carry_germs) {
+          src_extra.n = 0;
+        } else if (have_dstart) {
+          LoadExtraGermsSnapshot(*w, DiseaseSweepStartSlots(), src, &src_extra);
+        } else {
+          LoadExtraGermsLive(*w, src, &src_extra);
+        }
+        // Spend `share` of each from the running counts and the live source.
+        auto pay_extra = [&](const int32_t* share) {
+          for (int k = 0; k < src_extra.n; ++k) src_extra.count[k] -= share[k];
+          PayExtraGerms(w, src, src_extra, share);
+        };
 
         // May this cell offer `dst` anything at all, and what mass does the receiving side
         // count as in the flow formula? These are the *pricing* gates, and every one of them
@@ -3803,10 +4279,15 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
             return false;
           }
           const int32_t share = germ_share(amount);
+          int32_t extra_share[ext::kDiseaseSlots - 1];
+          ShareExtraGerms(src_extra, amount / src_mass, extra_share);
           if (!spawn_falling(dst, elem, amount, start[src].temperature, src_germ_idx, share)) {
             return false;
           }
           src_germs -= share;
+          HandOffExtraGerms(w, ext::kExtraDiseaseHandedOffFallingLiquid, w->GameIndex(dst),
+                            src_extra, extra_share);
+          pay_extra(extra_share);
           src_mass -= amount;
           const double src_before = GridCellEnergy(*w, table, src);
           if (cells[src].mass > 0.0f) {
@@ -3835,10 +4316,16 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
           // Priced before the mover runs, against the running mass and count, and handed to
           // it; the source pays only once the mover has taken it.
           const int32_t share = germ_share(amount);
+          int32_t extra_share[ext::kDiseaseSlots - 1];
+          ShareExtraGerms(src_extra, amount / src_mass, extra_share);
           if (!move_into(dst, amount, share)) return false;
           src_germs -= share;
           if (carry_germs && w->DiseaseIdx(src) == src_germ_idx) {
             ModifyCellDiseaseCount(w, src, -share);
+          }
+          if (carry_germs) {
+            DeliverExtraGerms(w, *diseases, dst, src_extra, extra_share);
+            pay_extra(extra_share);
           }
           src_mass -= amount;
           const double src_before = GridCellEnergy(*w, table, src);
@@ -3913,6 +4400,13 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
             return table.Phase(cells[c].element) < kStateLiquid;
           };
 
+          // hydrostatics (sim/hydrostatic.h, tunable `HydrostaticsEnabled`): the transfers
+          // between two cells of the SAME liquid move to `StepHydrostatic` -- the downward
+          // pour's 1% pressure arm, and sideways and up into the same liquid. Liquid entering
+          // gas or vacuum (falling, pouring, spreading, rising over maxMass) stays here. The
+          // inverted-gravity element keeps all of vanilla's.
+          const bool hydro_same_liquid = tun.hydrostatics_enabled != 0 && !grav_inverted;
+
           bool turn_over = false;
           if (interior(x, y + vy)) {
             const size_t below = static_cast<size_t>(static_cast<ptrdiff_t>(src) + vy * pw);
@@ -3932,9 +4426,12 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
                 // moves 2.4876 kg, the pressure arm; the room arm gives 1.2625 kg.
                 const float dm = below_phase == kStateLiquid ? start[below].mass : 0.0f;
                 const float sm = src_mass;
-                float amount =
-                    std::max(0.0f, std::max(sm * tun.liquid_pressure_ratio, e.maxMass) - dm) *
-                    tun.liquid_pour_share;
+                // hydrostatics (sim/hydrostatic.h): with the mode on only the room arm pours,
+                // so no cell is packed past maxMass; depth pressure is `StepHydrostatic`'s.
+                const float pour_target = hydro_same_liquid
+                                              ? e.maxMass
+                                              : std::max(sm * tun.liquid_pressure_ratio, e.maxMass);
+                float amount = std::max(0.0f, pour_target - dm) * tun.liquid_pour_share;
                 amount = std::min({amount, sm, e.viscosity});
                 // The minimum is only enforced on a cell that holds more than the minimum,
                 // so the last dribble of a nearly empty cell still drains.
@@ -3986,6 +4483,51 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
                   // the live cell is then cleared to vacuum outright, which
                   // also drops anything a neighbour pushed into it earlier in this sweep.
                   // That is Klei's, and the ledger charges what really left.
+                  //
+                  // `FlowKeepInflow` 1 (tunables.def): the particle above is unchanged, and the
+                  // live cell keeps what it took since the sweep began -- the same liquid, its
+                  // mass less the particle's -- instead of being cleared. Only when the live cell
+                  // still holds the particle's element and more of it than the particle took;
+                  // anything else (no inflow, or a cell the sweep turned into another element)
+                  // runs Klei's branch below.
+                  const float live_mass = cells[src].mass;
+                  const float kept = live_mass - src_mass;
+                  if (tun.flow_keep_inflow != 0 && cells[src].element == elem && kept > 0.0f) {
+                    const double before = GridCellEnergy(*w, table, src);
+                    // The temperature that closes the cell's energy: what it held, less what
+                    // the particle carried away at its start temperature, over what stays. One
+                    // element, so the heat capacity cancels. A rounding that leaves no sane
+                    // temperature keeps the live one; the ledger books the difference either way.
+                    const double kept_t =
+                        (static_cast<double>(live_mass) * cells[src].temperature -
+                         static_cast<double>(src_mass) * start[src].temperature) /
+                        static_cast<double>(kept);
+                    const float live_t = cells[src].temperature;
+                    // Payload and germs leave in the particle's share of the live mass, at the
+                    // particle's temperature.
+                    const float share = src_mass / live_mass;
+                    w->PayloadRelease(src, share, start[src].temperature,
+                                      ext::kPayloadReleasedFalling);
+                    cells[src].mass = kept;
+                    cells[src].temperature =
+                        std::isfinite(kept_t) && kept_t >= 1.0 && kept_t <= tun.max_temperature
+                            ? static_cast<float>(kept_t)
+                            : live_t;
+                    // Slot 0: the record carried `src_germs` of `src_germ_idx`. The cell keeps
+                    // the rest when it still holds that disease; when inflow brought another
+                    // one into slot 0, the record's germs were never in the live slot.
+                    if (w->DiseaseIdx(src) == src_germ_idx && src_germs > 0) {
+                      ModifyCellDiseaseCount(w, src, -std::min(src_germs, w->Disease()[src].count));
+                    }
+                    // Extra slots: handed off at the running counts as in Klei's branch, and
+                    // spent from the live slots instead of clearing them.
+                    HandOffExtraGerms(w, ext::kExtraDiseaseHandedOffFallingLiquid,
+                                      w->GameIndex(src), src_extra, src_extra.count);
+                    PayExtraGerms(w, src, src_extra, src_extra.count);
+                    w->NoteUnstable(src_mass);
+                    w->NoteUnstableEnergy(GridCellEnergy(*w, table, src) - before);
+                    w->TouchSubstance(src);
+                  } else {
                   w->NoteUnstable(cells[src].mass);
                   w->NoteUnstableEnergy(-GridCellEnergy(*w, table, src));
                   w->PayloadRelease(src, 1.0f, cells[src].temperature,
@@ -3995,7 +4537,13 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
                   cells[src].temperature = 0.0f;
                   w->MutableDiseaseIdx(src) = 0xFF;
                   w->MutableDisease(src) = SaveDisease{};
+                  // ext::kSetMultiDiseasePolicy: the record carries the running count of slot
+                  // 0; the cell's other diseases go with it at theirs, and the cell keeps none.
+                  HandOffExtraGerms(w, ext::kExtraDiseaseHandedOffFallingLiquid,
+                                    w->GameIndex(src), src_extra, src_extra.count);
+                  ClearExtraDiseaseSlots(w, src);
                   w->TouchSubstance(src);
+                  }
                 }
                 // Either way the cell's turn is over. On the spawn branch Klei asks the game
                 // to take the liquid as a falling particle and empties the cell only if the
@@ -4025,6 +4573,7 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
             const size_t dst = static_cast<size_t>(ny) * pw + nx;
             float dm = 0.0f;
             if (!receiving_mass(dst, &dm)) continue;
+            if (hydro_same_liquid && start[dst].element == elem) continue;
             const float sm = src_mass;
             float amount = 0.0f;
             if (dy[k] == 0) {
@@ -4153,6 +4702,10 @@ inline bool DisplaceLiquidDirectional(World* w, const ElementTable& table, uint1
     // merged into the destination before `ClearCell` empties the source.
     if (diseases != nullptr && w->DiseaseActive()) {
       AddDiseaseToCell(w, *diseases, dst, w->DiseaseIdx(src), w->Disease()[src].count);
+      // And every other disease it holds, whole; `ClearCell` below empties its slots.
+      ExtraGerms src_extra;
+      LoadExtraGermsLive(*w, src, &src_extra);
+      DeliverExtraGerms(w, *diseases, dst, src_extra, src_extra.count);
     }
     // Layer C: all of the source's liquid went into `dst`, so all of its payload goes too,
     // before the ClearCell below would release it.
@@ -4252,6 +4805,17 @@ inline void StepLiquidDisplacement(World* w, const ElementTable& table, int32_t 
       const int32_t germs = static_cast<int32_t>(static_cast<float>(germ_count) * germ_share);
       AddDiseaseToCell(w, *diseases, dst, germ_idx, germs);
       ModifyCellDiseaseCount(w, src, -germs);
+      // The same slice of every other disease, priced against the same START copy.
+      ExtraGerms slice_extra;
+      if (have_dstart) {
+        LoadExtraGermsSnapshot(*w, DiseaseSweepStartSlots(), src, &slice_extra);
+      } else {
+        LoadExtraGermsLive(*w, src, &slice_extra);
+      }
+      int32_t slice_extra_share[ext::kDiseaseSlots - 1] = {};
+      ShareExtraGerms(slice_extra, germ_share, slice_extra_share);
+      DeliverExtraGerms(w, *diseases, dst, slice_extra, slice_extra_share);
+      PayExtraGerms(w, src, slice_extra, slice_extra_share);
     }
     return moved;
   };

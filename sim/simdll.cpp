@@ -40,6 +40,9 @@
 #include "raycast.h"
 #include "payload_mix.h"
 #include "effervescence.h"
+#include "ignition.h"
+#include "hydrostatic.h"
+#include "mixture_phase.h"
 #include "physics.h"
 #include "projection.h"
 #include "ext_events.h"
@@ -248,6 +251,14 @@ struct Sim {
   // payload counterpart of the mass ledger's buckets, so "released but unheard" has a number.
   int32_t stream_payload_released = -1;
   int32_t stream_payload_consumed = -1;
+  int32_t stream_extra_disease_consumed = -1;
+  // Combustion (sim/ignition.h). The cache is empty until the first scan runs, so a world
+  // nobody subscribed allocates nothing for it.
+  int32_t stream_autoignition = -1;
+  AutoIgnitionCache autoignition_cache;
+  // Liquid layer L1 (sim/mixture_phase.h): what mixture condensation handed the game, cumulative
+  // since SIM_Initialize. Read by `SIM_DebugMixturePhaseCensus`.
+  MixturePhaseTotals mixture_phase_totals;
   std::vector<double> payload_unreported =
       std::vector<double>(static_cast<size_t>(ext::CellPropertyRegistry::kMaxProperties) *
                               static_cast<size_t>(ext::kExtMaxArity),
@@ -321,6 +332,15 @@ struct Sim {
   // ext::kSetBlockedGasAddPolicy. Here and not on World for the reason the header gives: it is
   // a session setting, so an Allocate or a Load must not reset it, and it is never saved.
   int32_t blocked_gas_add_policy = ext::kBlockedGasAddVanilla;
+
+  // ext::kSetMultiDiseasePolicy. Here for the same reason, and pushed into the World at the
+  // top of every frame rather than once when the message lands: the World owns the slot
+  // STORAGE, and an Allocate or a Load builds a new World that would otherwise come back
+  // without it. `World::SetMultiDisease` is a bool compare when nothing changed.
+  int32_t multi_disease_policy = ext::kMultiDiseaseVanilla;
+  // Set by the frame that installed a load's extra disease slots and dropped
+  // some; the note goes out from `PrepareGameData` on the game's thread, never the worker's.
+  bool disease_slot_note = false;
 };
 
 Sim* g = nullptr;
@@ -420,8 +440,9 @@ void StopWorker() {
 
 void Report(const char* text) {
   if (!g || !g->callback) return;
-  // GameHandledMessages.ReportMessage: the payload's first pointer-sized field is a
-  // char* the game turns into a log line.
+  // Sent as id 0, `GameHandledMessages.ExceptionHandler`, whose payload is two char*: the
+  // game passes the first to its crash reporter as the call stack, and the second, null
+  // here, as the dump file name.
   struct {
     const char* message;
     const char* callstack;
@@ -460,6 +481,16 @@ void FlushLiquidPayloadRecords() {
     }
   }
   con.clear();
+  // The germs `ConsumedMassInfo` had no field for. There is no `unheard` ledger for these:
+  // the payload one exists because a liquid payload is CONSERVED matter that has to be
+  // accounted for wherever it ends up, and germs a consumer took are not -- vanilla destroys
+  // germs at a consumer every day. An unsubscribed stream therefore simply drops them, which
+  // is exactly what happens today to all but the dominant one.
+  std::vector<ext::ExtraDiseaseConsumed>& edc = g->world.ExtraDiseaseConsumedRecords();
+  for (const ext::ExtraDiseaseConsumed& r : edc) {
+    g->ext_events.Emit(g->stream_extra_disease_consumed, &r, sizeof(r));
+  }
+  edc.clear();
 }
 
 void EmitRefusal(int32_t message_id, ext::ExtRefusalReason reason, int32_t got, int32_t want) {
@@ -792,8 +823,10 @@ void MixGasIntoPromotedCell(size_t cell, uint16_t element, float mass, float tem
 // The graph is brought up to date first. `ActivateVolumeFractions` builds it when the world
 // has never had one; a pending geometry change (`RoomsDirty`) would otherwise be picked up at
 // the next frame, after this promotion had already been written against the old room ids.
-bool PromoteAndMixBlockedGas(size_t cell, uint16_t element, float mass, float temperature,
-                             uint8_t disease_idx, int32_t disease_count) {
+// The room graph brought up to date, then `cell`'s room: -1 when the cell is in none. Shared by
+// the blocked-add promotion below and SIM_PromoteRoomWithGas, which must agree on which room a
+// cell is in at the moment they promote it.
+int32_t CurrentRoomOf(size_t cell) {
   if (!g->vf_active || g->vf_rooms.room_of.size() != g->world.PaddedCount()) {
     ActivateVolumeFractions();
   } else if (g->world.RoomsDirty()) {
@@ -801,7 +834,12 @@ bool PromoteAndMixBlockedGas(size_t cell, uint16_t element, float mass, float te
                                        g->world.GameHeight());
     g->world.MutableRoomsDirty() = false;
   }
-  const int32_t room = g->vf_rooms.room_of[cell];
+  return g->vf_rooms.room_of[cell];
+}
+
+bool PromoteAndMixBlockedGas(size_t cell, uint16_t element, float mass, float temperature,
+                             uint8_t disease_idx, int32_t disease_count) {
+  const int32_t room = CurrentRoomOf(cell);
   if (room < 0) return false;
   gas::PromoteRoomAndAbsorbGas(g->world, g->elements, g->vf_rooms, room);
   MixGasIntoPromotedCell(cell, element, mass, temperature, disease_idx, disease_count);
@@ -852,6 +890,8 @@ void ApplyModifyCell(const Sim::Pending& p) {
   g->world.MarkProjectDirty(cell);
 
   const CellModContext cm{&g->world, &g->elements, &g->diseases, g->displace_rotation};
+  // Read before the write: a cell turning solid or open changes the room graph (below).
+  const bool was_solid = g->elements.IsSolid(g->world.Phase(cell).element);
 
   // The clamp. It is a *conditional* clamp — the values are only touched when
   // the message is already out of range, so an in-range negative-mass message keeps its
@@ -939,7 +979,18 @@ void ApplyModifyCell(const Sim::Pending& p) {
       break;
   }
 
-  // `!= -1`, not `>= 0`:. Every other negative index is pushed and handed back
+  // A THIRD GEOMETRY CHOKE POINT for the room graph, beside ApplyCellProperties and
+  // TransitionCell (gas_rooms.h's IsOpenCell is `!IsSolid` as well as the impermeable bit). ONI
+  // closes a pressure door with ReplaceAndDisplaceElement to the door's solid element and
+  // SolidImpermeable, never kGasImpermeable (Door.cs), and opens it with ReplaceAndDisplace to
+  // Vacuum, so no door ever rebuilt the graph: an airlock test's chamber stayed one room
+  // with both closed doors and the vacuum outside. Only on a flip, so a mass top-up of a tile
+  // costs nothing.
+  if (was_solid != g->elements.IsSolid(g->world.Phase(cell).element)) {
+    g->world.MutableRoomsDirty() = true;
+  }
+
+  // `!= -1`, not `>= 0`, as Klei's. Every other negative index is pushed and handed back
   // to the game, which is the sort of thing that only matters once.
   if (m.callbackIdx != -1) g->callbacks.push_back(CallbackInfo{m.callbackIdx});
 }
@@ -980,6 +1031,10 @@ void ApplyDig(const Sim::Pending& p) {
   e.element = g->elements.VacuumIndex();
   g->world.MutableDisease(cell) = SaveDisease{};
   g->world.MutableDiseaseIdx(cell) = 0xFF;
+  // Class 2 of the slot audit in `disease.h`: the cell was emptied, so every disease in it
+  // goes. `ore.diseaseIdx`/`diseaseCount` still report slot 0 alone, which is the reported
+  // surface vanilla has and the managed side knows how to read.
+  ClearExtraDiseaseSlots(&g->world, cell);
   if (m.callbackIdx >= 0) g->callbacks.push_back(CallbackInfo{m.callbackIdx});
 }
 
@@ -1159,11 +1214,12 @@ void ApplyMassConsumption(const Sim::Pending& p) {
   // `StepElementConsumers` now, so passing a real pointer here is what actually engages it for
   // this call site -- the shared function's own gate does nothing for a caller still passing
   // `nullptr`.
-  const gas::RoomGraph* rooms =
+  gas::RoomGraph* rooms =
       (g->vf_active && g->vf_rooms.room_of.size() == g->world.PaddedCount()) ? &g->vf_rooms
                                                                               : nullptr;
   float remaining = m.mass;
   g->world.PayloadBeginConsume();
+  g->world.ExtraDiseaseBeginConsume();
   if (m.height == 0) {
     FloodRemoved(&g->world, g->elements, g->diseases, &remaining, m.elementIdx, &info, x, y,
                  m.radius, &g->flow.scratch, rooms);
@@ -1176,6 +1232,10 @@ void ApplyMassConsumption(const Sim::Pending& p) {
                              info.temperature,
                              static_cast<size_t>(y) * static_cast<size_t>(g->world.PaddedWidth()) +
                                  static_cast<size_t>(x));
+  // ext::kSetMultiDiseasePolicy: the germs `MassConsumedCallback` has no field for. `info`
+  // still carries the dominant disease, so the vanilla callback below is unchanged; these are
+  // the other slots, keyed by the same callbackIdx.
+  g->world.ExtraDiseaseEndConsume(ext::kPayloadConsumerMassConsumption, m.callbackIdx);
   g->world.NoteConsumed(info.mass);
 
   if (m.callbackIdx != -1) {
@@ -1280,6 +1340,31 @@ void ApplyAddCellPropertyAmount(const Sim::Pending& p) {
   // so it is refused here rather than stranded.
   if (prop->follows_liquid_mass &&
       g->elements.Phase(g->world.Phase(cell).element) != kStateLiquid) {
+    EmitRefusal(p.id, ext::kExtRefusalBadTarget, got, 0);
+    return;
+  }
+  // Odour, the same rule for gas, on the predicate the mixing pass scrubs by -- so an
+  // amount this accepts is one that pass will not zero on the next substep. A promoted room's
+  // cell carries gas here though the vanilla grid calls it vacuum.
+  //
+  // A CONSERVED amount (smoke) is the exception. A positive add on a gasless
+  // cell -- liquid, vacuum or solid -- falls into its settle target on the same cell, the rule
+  // `World::GasPayloadDrop` already applies when a cell's gas leaves it. The add was aimed one
+  // frame earlier, at a cell that carried gas when it was sent: a burn's soot sent into its air
+  // arrives after the steam has condensed there (a live smoke test refused 16 such adds, 25 g).
+  // A negative add still refuses (an amount aimed at the air must not draw the deposit down), and
+  // so does a conserved property with no target, whose amount would be stranded.
+  if (prop->follows_gas_mass && !(GasCarrierMass(g->world, g->elements, cell) > 0.0f)) {
+    uint32_t target_bits = 0;
+    if (prop->conserved_gas && prop->settle_target >= 0 && m.amount > 0.0f &&
+        reg.Read(prop->settle_target, cell, m.component, &target_bits)) {
+      float target = 0.0f;
+      memcpy(&target, &target_bits, 4);
+      target += m.amount;
+      memcpy(&target_bits, &target, 4);
+      reg.Write(prop->settle_target, cell, m.component, target_bits);
+      return;
+    }
     EmitRefusal(p.id, ext::kExtRefusalBadTarget, got, 0);
     return;
   }
@@ -1521,6 +1606,16 @@ void ApplyConvertToVanillaMass(const Sim::Pending& p) {
   const float removed =
       gas::RemoveSpecies(g->world, cell, static_cast<uint16_t>(m.speciesIdx), m.massKg);
   if (!(removed > 0.0f)) return;
+  // Wake the cell, as ApplyInjectGasSpecies does and for the same reason: RemoveSpecies only
+  // marks it dirty, and MixRoomPooled skips a room whose every cell sleeps. Without this a vent
+  // drawing a settled room empties the cells it reaches and the rest never flow to it (in an
+  // airlock test one chamber cell held 79.205 kPa beside three empty ones for 60 s,
+  // and the airlock waited for a vacuum that never came). The refusal below re-injects, which
+  // leaves the cell awake; that costs one mixing pass and changes nothing else.
+  gas::WakeMixtureCell(g->world,
+                       g->vf_rooms.room_of.size() == g->world.PaddedCount() ? &g->vf_rooms
+                                                                            : nullptr,
+                       cell);
 
   // Same accept/displace contract ApplyMassEmission uses for every other building that puts
   // matter into a cell (match, vacuum, or DisplaceGasFromDrain) -- reused, not reinvented.
@@ -1529,7 +1624,15 @@ void ApplyConvertToVanillaMass(const Sim::Pending& p) {
   PhaseEntry& c = g->world.Phase(cell);
   const uint16_t vacuum = g->elements.VacuumIndex();
   const uint16_t was = c.element;
-  bool ok = was == static_cast<uint16_t>(m.speciesIdx) || was == vacuum;
+  // An EMPTY gas entry takes the species as vacuum would: it holds nothing to displace. The
+  // vent's pair (convert, then kRemoveVanillaMass) leaves its species' element on the entry at
+  // 0 kg, and Mod 1's Active Vent draws a mixture one species per Sim200ms; when two of those
+  // land in one drain the second species met the first's empty entry, DisplaceGas moved nothing
+  // out of it (physics.h, `!(d.mass > 0)`), and the draw was refused and refunded to the mixture
+  // after the vent had already piped it (in an airlock test, 16.4 kg of air drawn into the
+  // pipe from a 4.5 kg chamber). Gas only: an empty liquid or solid entry is not air.
+  bool ok = was == static_cast<uint16_t>(m.speciesIdx) || was == vacuum ||
+            (g->elements.Phase(was) == kStateGas && !(c.mass > 0.0f));
   if (!ok && g->elements.Phase(static_cast<uint16_t>(m.speciesIdx)) == kStateGas) {
     ok = DisplaceGasFromDrain(cm, cell, was);
   }
@@ -1578,6 +1681,25 @@ void ApplyPromoteRoom(const Sim::Pending& p) {
   }
 }
 
+// Framework extension (abi/sim_abi_ext.h). See kPromoteRoomAbsorb's comment there: the
+// promotion `ApplyPromoteRoom` does, with the room's vanilla gas moved into the mixture in the
+// same step, against a room graph brought up to date first (as `PromoteAndMixBlockedGas` does).
+void ApplyPromoteRoomAbsorb(const Sim::Pending& p) {
+  ext::PromoteRoomAbsorbMessage m{};
+  if (!Payload(p, &m) || !g->world.ValidGameCell(m.cellIdx)) return;
+  if (!g->vf_active || g->vf_rooms.room_of.size() != g->world.PaddedCount()) {
+    ActivateVolumeFractions();
+  } else if (g->world.RoomsDirty()) {
+    g->vf_rooms = gas::BuildRoomGraph(g->world, g->elements, g->world.GameWidth(),
+                                       g->world.GameHeight());
+    g->world.MutableRoomsDirty() = false;
+  }
+  const size_t cell = g->world.Padded(static_cast<size_t>(m.cellIdx));
+  const int32_t room = g->vf_rooms.room_of[cell];
+  if (room < 0) return;
+  gas::PromoteRoomAndAbsorbGas(g->world, g->elements, g->vf_rooms, room);
+}
+
 // Framework extension (abi/sim_abi_ext.h). See kSetBlockedGasAddPolicy's comment there. An
 // unknown policy is refused rather than clamped: a caller asking for a behaviour this build
 // does not have must not silently get a different one.
@@ -1585,12 +1707,23 @@ void ApplyPromoteRoom(const Sim::Pending& p) {
 void ApplySetCellPropertyTransport(const Sim::Pending& p) {
   ext::SetCellPropertyTransportMessage m{};
   if (!Payload(p, &m)) return;
-  if (m.transport != ext::kTransportStatic && m.transport != ext::kTransportFollowsLiquidMass) {
+  if (m.transport != ext::kTransportStatic && m.transport != ext::kTransportFollowsLiquidMass &&
+      m.transport != ext::kTransportFollowsGasMass &&
+      m.transport != ext::kTransportFollowsGasMassConserved) {
     Report("kSetCellPropertyTransport: unknown transport");
     return;
   }
-  if (!g->world.ExtCells().SetFollowsLiquidMass(
-          m.propertyIdx, m.transport == ext::kTransportFollowsLiquidMass)) {
+  // Static clears both carriers; either carrier clears the other (see `SetFollowsGasMass`).
+  ext::CellPropertyRegistry& reg = g->world.ExtCells();
+  const bool gas = m.transport == ext::kTransportFollowsGasMass ||
+                   m.transport == ext::kTransportFollowsGasMassConserved;
+  const bool ok =
+      gas ? reg.SetFollowsGasMass(m.propertyIdx, true,
+                                  m.transport == ext::kTransportFollowsGasMassConserved)
+          : reg.SetFollowsLiquidMass(m.propertyIdx,
+                                     m.transport == ext::kTransportFollowsLiquidMass) &&
+                reg.SetFollowsGasMass(m.propertyIdx, false);
+  if (!ok) {
     EmitRefusal(ext::kSetCellPropertyTransport, ext::kExtRefusalBadTarget,
                 static_cast<int32_t>(p.payload.size()), 0);
     return;
@@ -1621,6 +1754,38 @@ void ApplySetPayloadMixing(const Sim::Pending& p) {
     return;
   }
   // The hoisted list carries a copy of the rate -- see `World::PayloadProperty`.
+  g->world.RefreshLiquidPayload();
+}
+
+// Framework extension (abi/sim_abi_ext.h). See kSetPayloadDecay's comment there. Every refusal
+// goes to "sim.message_refused": unlike a mixing rate, nothing here is clamped, because each
+// refused case is a caller naming something that does not exist or cannot decay.
+void ApplySetPayloadDecay(const Sim::Pending& p) {
+  ext::SetPayloadDecayMessage m{};
+  if (!Payload(p, &m)) return;
+  if (!g->world.ExtCells().SetDecay(m.propertyIdx, m.component, m.halfLifeSeconds, m.floor)) {
+    EmitRefusal(ext::kSetPayloadDecay, ext::kExtRefusalBadTarget,
+                static_cast<int32_t>(p.payload.size()), 0);
+    return;
+  }
+  // The hoisted list carries a pointer to the half-lives and a copy of the floor.
+  g->world.RefreshLiquidPayload();
+}
+
+// Framework extension (abi/sim_abi_ext.h). See kSetGasPayloadSettle's comment there. Every
+// refusal goes to "sim.message_refused", for the reason kSetPayloadDecay's do: only the surface
+// multiplier is clamped, and every refused case names something that does not exist or cannot
+// settle.
+void ApplySetGasPayloadSettle(const Sim::Pending& p) {
+  ext::SetGasPayloadSettleMessage m{};
+  if (!Payload(p, &m)) return;
+  if (!g->world.ExtCells().SetSettle(m.propertyIdx, m.component, m.halfLifeSeconds,
+                                     m.surfaceMultiplier, m.targetPropertyIdx)) {
+    EmitRefusal(ext::kSetGasPayloadSettle, ext::kExtRefusalBadTarget,
+                static_cast<int32_t>(p.payload.size()), 0);
+    return;
+  }
+  // The hoisted list carries the target pointer, the half-lives and the multiplier.
   g->world.RefreshLiquidPayload();
 }
 
@@ -1717,6 +1882,24 @@ void ApplySetBlockedGasAddPolicy(const Sim::Pending& p) {
     return;
   }
   g->blocked_gas_add_policy = m.policy;
+}
+
+// Framework extension (abi/sim_abi_ext.h). See kSetMultiDiseasePolicy's comment there. An
+// unknown policy is refused rather than clamped, for kSetBlockedGasAddPolicy's reason: a
+// caller asking for a behaviour this build does not have must not silently get another one.
+//
+// The World is updated here as well as at the top of the frame so that a world already
+// allocated when the message arrives gets its slots without waiting a frame -- and turning
+// the policy OFF frees them here, which is the only place that can happen promptly.
+void ApplySetMultiDiseasePolicy(const Sim::Pending& p) {
+  ext::SetMultiDiseasePolicyMessage m{};
+  if (!Payload(p, &m)) return;
+  if (m.policy != ext::kMultiDiseaseVanilla && m.policy != ext::kMultiDiseasePerCell) {
+    Report("kSetMultiDiseasePolicy: unknown policy");
+    return;
+  }
+  g->multi_disease_policy = m.policy;
+  g->world.SetMultiDisease(m.policy == ext::kMultiDiseasePerCell);
 }
 
 // Framework extension (abi/sim_abi_ext.h). See kSetInvertedGravityElement's comment there.
@@ -2047,6 +2230,167 @@ void ApplyCellEnergy(const Sim::Pending& p) {
   }
 }
 
+// Lands up to `owed` kJ in padded cell `cell`, priced against both layers and clamped to
+// [CellEnergyMinTemperature, MaxTemperature]. Returns what landed. What did not, and why, goes to
+// `*unlanded_mass` (the cell holds no more than CellEnergyMinMassKg, or no heat capacity: nothing
+// lands) or `*unlanded_clamp` (the clamp cut the payment). An unclamped payment's float rounding is
+// in neither; the caller reads it as owed - landed. Books the PhaseEntry's share as
+// cell_energy_msg, marks the cell dirty, wakes a sleeping mixture cell and transitions the cell,
+// as the message always has.
+static double LandMixtureCellEnergy(size_t cell, double owed, double* unlanded_mass,
+                                    double* unlanded_clamp) {
+  PhaseEntry& c = g->world.Phase(cell);
+  const Element& e = g->elements.At(c.element);
+  const bool phased = (e.state & kStateMask) != 0;
+  double mass = 0.0;
+  double hc_vanilla = 0.0;
+  if (phased) {
+    mass = c.mass;
+    hc_vanilla = static_cast<double>(c.mass) * e.specificHeatCapacity;
+  }
+  double hc_mixture = 0.0;
+  const uint8_t mask = g->world.GasOccupiedMask(cell);
+  for (int s = 0; s < gas::kMaxSpeciesPerCell; ++s) {
+    if (!(mask & (1u << s))) continue;
+    const double slot_kg = g->world.GasMass(cell, s);
+    mass += slot_kg;
+    hc_mixture += slot_kg * g->elements.At(g->world.GasSpecies(cell, s)).specificHeatCapacity;
+  }
+  const double hc = hc_vanilla + hc_mixture;
+  if (!(mass > g_tunables.cell_energy_min_mass_kg) || !(hc > 0.0)) {
+    *unlanded_mass += owed;
+    return 0.0;
+  }
+
+  const float t = c.temperature;
+  double target = static_cast<double>(t) + owed / hc;
+  bool clamped = false;
+  if (target > g_tunables.max_temperature) {
+    target = g_tunables.max_temperature;
+    clamped = true;
+  }
+  if (target < g_tunables.cell_energy_min_temperature) {
+    target = g_tunables.cell_energy_min_temperature;
+    clamped = true;
+  }
+  const float next = static_cast<float>(target);
+  c.temperature = next;
+  const double dT = static_cast<double>(next) - static_cast<double>(t);
+  const double landed = hc * dT;
+  if (clamped) *unlanded_clamp += owed - landed;
+  // Only the PhaseEntry's share entered the vanilla ledger's grid; the mixture's share is in a
+  // layer the ledger does not hold (see the message's comment).
+  g->world.NoteCellEnergyMsg(hc_vanilla * dT);
+
+  g->world.MarkProjectDirty(cell);
+  // A temperature change moves the room's pressures, so a sleeping mixture cell wakes, as
+  // MixGasIntoPromotedCell wakes one on arrival.
+  if (mask != 0 && LiveRooms() != nullptr && g->world.GasSleeping(cell)) {
+    g->world.MutableGasSleeping(cell) = 0;
+    gas::RoomOnCellWoke(g->vf_rooms, cell);
+  }
+  // Klei's message transitions the cell it heats; so does this one, on the PhaseEntry only.
+  if (phased && c.mass > 0.0f) {
+    const int32_t pw = g->world.PaddedWidth();
+    const int32_t y = static_cast<int32_t>(cell / static_cast<size_t>(pw));
+    const int32_t x = static_cast<int32_t>(cell - static_cast<size_t>(y) * pw);
+    if (TransitionCell(&g->world, g->elements, x, y, &g->state_change_ores, PhaseRules{},
+                       nullptr, FrameVisible(), g->debug_editing, &g->falling_liquid)) {
+      g->world.TouchSubstance(cell);
+    }
+  }
+  return landed;
+}
+
+// Framework extension (abi/sim_abi_ext.h). See kModifyMixtureCellEnergy's comment there for the
+// contract. ApplyCellEnergy's arithmetic with two differences: the heat capacity is the whole
+// cell's (the PhaseEntry when its element has a phase, plus every mixture slot -- the sum
+// BlendGasTemperatureIntoCell weighs by), and there is no maxTemperature ceiling.
+//
+// NOTHING IS DELETED. A payment the cell
+// could not take -- the cell under CellEnergyMinMassKg, or the part past the temperature clamp --
+// was once booked as cell_energy_refused and destroyed. The falling-liquid exchange sends one of these
+// per touched cell per tick, and the cells under a drip change between the game's read and this
+// message's apply (in sprinkler tests: 50.0 kJ refused, then 230.6 kJ after
+// the game side had already gated every send on a fresh read). Only the sim sees the state the
+// payment meets, so the remainder is handled here: it is offered to the cell's four orthogonal gas
+// neighbours in the same world (each takes what its own clamp allows), and whatever is
+// still left goes into the cell's CellEnergyCarry, held -- in field 40, as a stock -- until the
+// cell's next payment lands it. The carry is used for this whether or not the `CellEnergyCarry`
+// row is on; the row still decides only what happens to an unclamped payment's float rounding.
+// The carry is saved (saveblob.h, kSaveVersionCellEnergyCarry, v21). KNOWN GAP: a cell that is never paid again
+// holds it for good (a sprinkler test: once the drip
+// stops). Follow-up, not here: offer a nonzero carry to the orthogonal gas
+// neighbours on the mixing tick. Stationeers: `GasMixture.AddEnergy` takes any amount, no clamp,
+// no refusal, so "nothing deleted" is a MATCH; the hand-off is ours, STRUCTURAL (ONI's per-cell
+// clamp and mass floor have no Stationeers counterpart).
+// Ledger: oniz_unlanded_mass / oniz_unlanded_clamp say why, oniz_handed and oniz_carried where it
+// went, and cell_energy_refused is left with the rounding alone (row off) or nothing (row on).
+void ApplyModifyMixtureCellEnergy(const Sim::Pending& p) {
+  ext::ModifyMixtureCellEnergyMessage m{};
+  if (!Payload(p, &m)) return;
+  // A non-finite amount is not a request for any heat: booking it would poison the ledger's
+  // sums for the rest of the session, so it is dropped unbooked.
+  if (!std::isfinite(m.kilojoules)) return;
+  if (!g->world.ValidGameCell(m.cellIdx)) {
+    g->world.NoteCellEnergyRefused(m.kilojoules);
+    return;
+  }
+  const size_t cell = g->world.Padded(static_cast<size_t>(m.cellIdx));
+  double* carry = g->world.CellEnergyCarry(cell);
+  const double carried_before = *carry;
+  const double owed = static_cast<double>(m.kilojoules) + carried_before;
+  *carry = 0.0;
+
+  double unlanded_mass = 0.0;
+  double unlanded_clamp = 0.0;
+  const double landed = LandMixtureCellEnergy(cell, owed, &unlanded_mass, &unlanded_clamp);
+  const double unlanded = unlanded_mass + unlanded_clamp;
+  const double rounding = (owed - landed) - unlanded;
+  g->world.NoteOnizUnlanded(unlanded_mass, unlanded_clamp);
+
+  double left = unlanded;
+  double handed = 0.0;
+  if (left != 0.0) {
+    const int64_t gi = static_cast<int64_t>(m.cellIdx);
+    const int32_t gw = g->world.GameWidth();
+    const int32_t gx = static_cast<int32_t>(gi % gw);
+    const int32_t gy = static_cast<int32_t>(gi / gw);
+    const int32_t home = g->world.WorldIndexOfGameCell(gx, gy);
+    // Orthogonal only, the grid's own adjacency (Klei's gas flow, MixPair and the stir): a
+    // diagonal would carry heat through a sealed wall corner into another room.
+    static const int kDx[4] = {0, 0, -1, 1};
+    static const int kDy[4] = {1, -1, 0, 0};
+    for (int k = 0; k < 4 && left != 0.0; ++k) {
+      const int32_t nx = gx + kDx[k];
+      const int32_t ny = gy + kDy[k];
+      if (nx < 0 || ny < 0 || nx >= gw) continue;
+      const int64_t ng = static_cast<int64_t>(ny) * gw + nx;
+      if (!g->world.ValidGameCell(ng)) continue;
+      if (g->world.WorldIndexOfGameCell(nx, ny) != home) continue;
+      const size_t n = g->world.Padded(static_cast<size_t>(ng));
+      // A neighbour is offered only gas: a solid or liquid neighbour is a different body, and
+      // heat reaches it by conduction, not by this message.
+      const Element& ne = g->elements.At(g->world.Phase(n).element);
+      const bool gas_vanilla = (ne.state & kStateMask) == kStateGas;
+      if (!gas_vanilla && g->world.GasOccupiedMask(n) == 0) continue;
+      double n_mass = 0.0;
+      double n_clamp = 0.0;
+      const double took = LandMixtureCellEnergy(n, left, &n_mass, &n_clamp);
+      handed += took;
+      left -= took;
+    }
+  }
+  g->world.NoteOnizHanded(handed);
+  g->world.NoteOnizCarried(left);
+
+  *carry = left + (g_tunables.cell_energy_carry != 0 ? rounding : 0.0);
+  const double carried_delta = *carry - carried_before;
+  g->world.NoteCellEnergyCarry(carried_delta);
+  g->world.NoteCellEnergyRefused(static_cast<double>(m.kilojoules) - landed - handed -
+                                 carried_delta);
+}
+
 void ApplyCellProperties(const Sim::Pending& p) {
   CellPropertiesMessage m{};
   if (!Payload(p, &m) || !g->world.ValidGameCell(m.cellIdx)) return;
@@ -2069,6 +2413,19 @@ void ApplyDiseaseModification(const Sim::Pending& p) {
   CellDiseaseModification m{};
   if (!Payload(p, &m) || !g->world.ValidGameCell(m.cellIdx)) return;
   const size_t cell = g->world.Padded(static_cast<size_t>(m.cellIdx));
+  // ext::kSetMultiDiseasePolicy. Klei's handler RELABELS: a message naming a disease overwrites
+  // the cell's index and adds the count, so 20000 food germs plus 5000 slime germs become 25000
+  // slime germs. Under the policy that is a slot-0 write naming a disease that may already sit
+  // in another slot (two slots, one disease), and it is how every game-side germ source --
+  // toilets, sneezes, emitter buildings through `SimMessages.ModifyDiseaseOnCell` -- reaches a
+  // cell. So with the policy on, a named disease takes the slot add every sim-side carrier
+  // uses. A count-only message (0xFF) keeps the body below: it changes slot 0's count and
+  // nothing else, class 1 of the slot audit in `disease.h`. Found live by a multi-disease
+  // test; an earlier audit had listed this handler as a removal.
+  if (g->world.MultiDisease() && m.diseaseIdx != 0xFF) {
+    AddDiseaseToCellMulti(&g->world, g->diseases, cell, m.diseaseIdx, m.diseaseCount);
+    return;
+  }
   if (m.diseaseIdx != 0xFF) {
     g->world.MutableDiseaseIdx(cell) = m.diseaseIdx;
     g->world.MutableDisease(cell).diseaseHash = g->diseases.HashOf(m.diseaseIdx);
@@ -2682,16 +3039,36 @@ void DrainQueue() {
   EachActive(static_cast<SimMessageHash>(ext::kSetCellProperty), &ApplyCellProperty);
   EachActive(static_cast<SimMessageHash>(ext::kPublishCellProperty), &ApplyPublishCellProperty);
   EachActive(static_cast<SimMessageHash>(ext::kSubscribeEventStream), &ApplySubscribeEventStream);
-  EachActive(static_cast<SimMessageHash>(ext::kInjectGasSpecies), &ApplyInjectGasSpecies);
-  EachActive(static_cast<SimMessageHash>(ext::kRemoveVanillaMass), &ApplyRemoveVanillaMass);
-  EachActive(static_cast<SimMessageHash>(ext::kConvertToVanillaMass), &ApplyConvertToVanillaMass);
+  // The three mass moves between the mixture and vanilla's grid run in ONE pass, in the order
+  // they were sent, because their callers send them as pairs and the pair only conserves in its
+  // own order: `ConvertFromVanilla` is inject-then-remove, and Mod 1's vent draw is
+  // convert-then-remove (the interim AirHandling names until an extract message exists). Run
+  // per category, every removal came before every conversion, so the vent's removal found the
+  // cell empty and took nothing, and its conversion then left the whole draw in vanilla's grid:
+  // a second copy of gas already piped away, frozen in a promoted cell where no vanilla kernel
+  // moves it (in an airlock test an emptied chamber cell read 98 kPa through the
+  // framework's vanilla fallback). Klei has none of these messages, so no Klei order applies.
+  for (const Sim::Pending& p : g->active) {
+    if (p.id == ext::kInjectGasSpecies) {
+      ApplyInjectGasSpecies(p);
+    } else if (p.id == ext::kRemoveVanillaMass) {
+      ApplyRemoveVanillaMass(p);
+    } else if (p.id == ext::kConvertToVanillaMass) {
+      ApplyConvertToVanillaMass(p);
+    }
+  }
   EachActive(static_cast<SimMessageHash>(ext::kPromoteRoom), &ApplyPromoteRoom);
+  EachActive(static_cast<SimMessageHash>(ext::kPromoteRoomAbsorb), &ApplyPromoteRoomAbsorb);
   EachActive(static_cast<SimMessageHash>(ext::kSetBlockedGasAddPolicy),
              &ApplySetBlockedGasAddPolicy);
+  EachActive(static_cast<SimMessageHash>(ext::kSetMultiDiseasePolicy),
+             &ApplySetMultiDiseasePolicy);
   EachActive(static_cast<SimMessageHash>(ext::kSetCellPropertyTransport),
              &ApplySetCellPropertyTransport);
   EachActive(static_cast<SimMessageHash>(ext::kSetPayloadMixing), &ApplySetPayloadMixing);
   EachActive(static_cast<SimMessageHash>(ext::kSetDissolvedTint), &ApplySetDissolvedTint);
+  EachActive(static_cast<SimMessageHash>(ext::kSetPayloadDecay), &ApplySetPayloadDecay);
+  EachActive(static_cast<SimMessageHash>(ext::kSetGasPayloadSettle), &ApplySetGasPayloadSettle);
   EachActive(static_cast<SimMessageHash>(ext::kSetEffervescence), &ApplySetEffervescence);
   EachActive(static_cast<SimMessageHash>(ext::kAddCellPropertyAmount),
              &ApplyAddCellPropertyAmount);
@@ -2727,6 +3104,14 @@ void DrainQueue() {
   EachActive(SimMessageHash::RadiationParamsModification, &ApplyRadiationParams);
   EachActive(SimMessageHash::Dig, &ApplyDig);
   EachActive(SimMessageHash::ModifyCell, &ApplyModifyCell);
+  // kModifyMixtureCellEnergy drains AFTER ModifyCell (it once drained before
+  // ModifyCellEnergy): heat sent to a cell in the same frame as a gas add meets the
+  // capacity the add left there, mixture slot included. Combustion (the campfire) sends a
+  // burn's product share by ModifyCell and the heat the share's ceiling held back by this message
+  // to the same cell; drained first, that heat met the old, smaller capacity and the 10000 K
+  // clamp cut it before the share's mass arrived.
+  EachActive(static_cast<SimMessageHash>(ext::kModifyMixtureCellEnergy),
+             &ApplyModifyMixtureCellEnergy);
   // The backwall is the one cell message with no home in `ProcessFrame` — the game's
   // backwall data is not one of the vectors that function walks, and where Klei applies it
   // has not been found. It is last here because nothing else reads it.
@@ -2912,10 +3297,33 @@ int StepPhysics(float elapsed) {
   // It sits after the skip test, not before it, so a skipped physics frame leaves the
   // buffer alone. That is what Klei does by construction: it does not call `UpdateData`.
   g->world.ClearFlow();
+  // ext::kSetMultiDiseasePolicy is a SESSION setting held on the Sim, but the slot storage it
+  // needs belongs to the World -- and a world can be reallocated or loaded at any point after
+  // the message arrived. Re-asserting it here is what makes the policy survive that; it is a
+  // bool compare in every frame but the one that changed something.
+  g->world.SetMultiDisease(g->multi_disease_policy == ext::kMultiDiseasePerCell);
+  // A load's extra disease slots, held until the policy above has reached the
+  // world and settled here before any kernel runs. See `InstallPendingDiseaseSlots`.
+  if (!g->world.PendingDiseaseSlots().empty()) {
+    InstallPendingDiseaseSlots(&g->world, g->diseases);
+    g->disease_slot_note = g->world.DroppedDiseaseSlots() > 0;
+  }
+
   // Whether any of the disease work below has anything to do. See `RefreshDiseaseActive`.
+  // Still a scan of slot 0 alone under the policy, and complete: invariant (a) in
+  // `sim/disease.h` means a cell whose slot 0 is empty holds nothing at all.
   g->world.RefreshDiseaseActive();
+  // ext::kSetMultiDiseasePolicy's empty-slot gate, recounted on the same edge and for the
+  // same reason: once a frame, so the sweeps and the snapshot inside the substep and region
+  // loops read a cached answer. A no-op when the policy is off or nothing has ever written a
+  // slot past the first, which is the common case.
+  g->world.RefreshDiseaseSlotsUsed();
+  // Odour: a decaying gas payload that has decayed to nothing drops its latch here, so
+  // an aired-out colony stops paying for the gas half of `StepPayloadMixing`. One scan of the
+  // property while the latch is up, nothing once it is down.
+  g->world.RecountGasPayload();
   // The room graph is a snapshot (gas_rooms.h's own file
-  // comment), and geometry can change during play -- digging, building
+  // comment), and geometry can change mid-session -- digging, building
   // (`ApplyCellProperties`), or a natural phase transition crossing a solid boundary
   // (`TransitionCell`, physics.h) -- any of which sets `World::RoomsDirty`. Checked once a
   // FRAME, here, not once a substep or once a region: several substeps can run in one frame
@@ -2964,11 +3372,14 @@ int StepPhysics(float elapsed) {
       // recomputed per kernel: pass the live RoomGraph only when it's actually in sync with
       // this world (same guard `ApplyPromoteRoom`/`SIM_DebugRoomOwned` use) -- a stale or
       // not-yet-built graph gates nothing rather than gating by a wrong cell mapping.
-      // `vf_active` off (every world with no promoted room) means this is always nullptr, so
-      // every gated kernel's default-nullptr fast path is exactly what runs -- byte-identical
-      // to vanilla. Every kernel below that has a promotion gate (`StepConduction`,
-      // `StepGasPressure` and `StepGasDisplacement`, the liquid kernels and the consumers)
-      // reads this same pointer, not one recomputed per call site.
+      // `vf_active` off (every pre-promotion world, the entire offline suite) means this is
+      // always nullptr, so every gated kernel's default-nullptr fast path is exactly what
+      // runs -- byte-identical to before any kernel started taking this parameter. Every
+      // kernel below that has a promotion gate (currently `StepConduction`;
+      // `StepGasPressure` and `StepGasDisplacement`, together the full "pressure-driven
+      // flow between cells"; `StepPostProcess`'s two gas swaps, see
+      // `InPromotedRoom` in physics.h -- see VANILLA-REPLACEMENT.md's numbered kernel list for
+      // the rest) reads this same pointer, not one recomputed per call site.
       // Not const: the two liquid sweeps move mixture gas out of a liquid's way, and
       // waking the cell it lands in updates the room's awake count.
       gas::RoomGraph* rooms =
@@ -2993,6 +3404,14 @@ int StepPhysics(float elapsed) {
         StepStateChange(&g->world, g->elements, &g->state_change_ores, ri,
                         &g->textures.exposed_to_sun, FrameVisible(), g->debug_editing,
                         &g->falling_liquid);
+        // Liquid layer L1, ours and not Klei's: the promoted rooms' mixture species condense by
+        // partial pressure. `StepStateChange` cannot see them -- a
+        // mixture-owned cell reads vacuum in the vanilla grid -- so this is the mixture's half of
+        // the same step, handing its condensate to the game through the falling-liquid list.
+        // Returns at once with no promoted room (`rooms` null: every vanilla world and the whole
+        // offline suite) or with `MixtureCondensation` 0.
+        StepMixtureStateChange(&g->world, g->elements, ri, rooms, FrameVisible(),
+                               g->debug_editing, &g->falling_liquid, &g->mixture_phase_totals);
       }
       // Gas and liquid are two sweeps, not one, and gas goes first. `SimBase::UpdateData`
       // runs the `UpdatePressure` sweep and only then `UpdateLiquid`,
@@ -3032,7 +3451,15 @@ int StepPhysics(float elapsed) {
         // and the flow accumulator this sweep reads back.
         StepLiquidDisplacement(&g->world, g->elements, g->pressure_dir, g->displace_rotation,
                                ri, rooms, &g->diseases);
-        // The fourth and last `CellSOA::CopyFrom` of the substep,. Two readers:
+        // liquid hydrostatics (sim/hydrostatic.h), ours and not Klei's: returns on its first
+        // line unless the tunable `HydrostaticsEnabled` is 1. After both liquid sweeps so it
+        // leaves Klei's `StepFlow` -> `StepLiquidDisplacement` pairing and their shared snapshot
+        // alone, and before the copy below so the flow texture and the germ pair sweep see
+        // the grid it left.
+        if (frame_tun.hydrostatics_enabled != 0) {
+          StepHydrostatic(&g->world, g->elements, ri, rooms, &g->diseases);
+        }
+        // The fourth and last `CellSOA::CopyFrom` of the substep. Two readers:
         // the flow texture's gate, so only the elements the texture can ask about are recorded
         // here (see `World::SnapshotFlowElements`), and the germ pair sweep, which retakes
         // the germ half itself (`StepDiseaseDiffusion`).
@@ -3134,7 +3561,7 @@ int StepPhysics(float elapsed) {
         const CellModContext cm{&g->world, &g->elements, &g->diseases, g->displace_rotation};
         StepPostProcess(&g->world, g->elements, g->displace_rotation, &g->unstable_cells, ri,
                         &g->falling_liquid, FrameVisible(), g->debug_editing, &g->world_damage,
-                        OverfullDisplace{&cm, &DoOverfullDisplace}, &g->diseases);
+                        OverfullDisplace{&cm, &DoOverfullDisplace}, &g->diseases, rooms);
       }
       // Only now are the cells the substep emptied turned into vacuum. Klei has no such
       // sweep at all — it clears a cell at the moment a mover empties it, or leaves the
@@ -3176,9 +3603,15 @@ int StepPhysics(float elapsed) {
           gas::EvictMixtureFromCondensedCells(g->world, g->elements, g->vf_rooms,
                                               g->displace_rotation);
         }
+        // The stir's share is per MIXING tick, which is every `room_mixing_every_n_ticks`
+        // substeps, so its dt is that many substeps.
+        const float stir_share = gas::StirShare(
+            frame_tun.room_stir_rate,
+            frame_tun.substep_seconds * static_cast<float>(frame_tun.room_mixing_every_n_ticks));
         // Both first guesses, from gastest.cpp's room-mixing benchmarks (see their definition).
         gas::TickRoomPooledMixing(g->world, g->elements, g->vf_rooms, frame_tun.room_mixing_rate,
-                                  g->vf_stable, frame_tun.room_mixing_sleep_threshold);
+                                  g->vf_stable, frame_tun.room_mixing_sleep_threshold,
+                                  stir_share);
       }
       ++g->vf_tick;
     }
@@ -3193,6 +3626,18 @@ int StepPhysics(float elapsed) {
     g->first_physics_substep = false;
     ++g->displace_rotation;
   }
+  // Combustion: the auto-ignition candidates, ONCE PER FRAME and after the last substep.
+  // Not inside the substep loop, because the list is a statement about the grid the game will
+  // see, and only the last substep's grid is published; per-substep records would describe
+  // states nothing else in this frame's update reflects, and repeat every candidate up to the
+  // substep count. Not before the loop, because a cell heated or flooded with fuel by this
+  // frame's physics should be a candidate in THIS frame's update. Before the ore loop and
+  // `BuildUpdate`, which is where the stream is published, and outside every region loop, since
+  // a neighbour can sit across a region boundary. A frame that ran no substep moved nothing and
+  // emits nothing. The gate (`MaybeStepAutoIgnition`) is O(1): a subscription flag and an
+  // attribute's key count, so an unsubscribed or undescribed world pays two compares.
+  MaybeStepAutoIgnition(substeps, g->world, g->elements, &g->autoignition_cache, &g->ext_events,
+                        g->stream_autoignition);
   // A transition that names a transition ore hands that share of the cell's mass to the
   // game rather than keeping it in the grid, so it has to be announced or the mass is
   // simply gone. Klei reports it in the same list as a dug-out cell.
@@ -3270,7 +3715,8 @@ void PublishSpawnOre() {
 // which is the one correctness instrument that works on a real 234-cycle colony where no
 // golden exists.
 //
-// Off unless a marker file `sim_digest.on` sits beside the DLL, because hashing four arrays
+// Off unless a marker file `sim_digest.on` is in the working directory (a relative `fopen`,
+// as for `sim_nothread.on`), because hashing four arrays
 // over a quarter of a million cells is not free and would otherwise pollute every frame-time
 // measurement taken in the live game.
 FILE* g_digest = nullptr;
@@ -3631,6 +4077,13 @@ void RegisterFirstPartyStreams() {
       ext::kStreamLiquidPayloadConsumed,
       static_cast<int32_t>(sizeof(ext::LiquidPayloadConsumed)), &error);
   if (g->stream_payload_consumed < 0) Report(error.c_str());
+  g->stream_extra_disease_consumed = g->ext_events.Register(
+      ext::kStreamExtraDiseaseConsumed,
+      static_cast<int32_t>(sizeof(ext::ExtraDiseaseConsumed)), &error);
+  if (g->stream_extra_disease_consumed < 0) Report(error.c_str());
+  g->stream_autoignition = g->ext_events.Register(
+      ext::kStreamAutoIgnition, static_cast<int32_t>(sizeof(ext::AutoIgnitionCandidate)), &error);
+  if (g->stream_autoignition < 0) Report(error.c_str());
 }
 
 
@@ -4210,6 +4663,10 @@ void* HandleImmediateMessage(int sim_msg_id, size_t len, const uint8_t* msg) {
         SaveDisease& d = g->world.MutableDisease(cell);
         d.diseaseHash = 0;
         d.count = 0;
+        // Class 2 of the slot audit in `disease.h`. Free in practice -- nothing has claimed a
+        // slot this early -- but the ring replaces the cell's contents outright, so it is
+        // listed with the rest rather than argued away by when it happens to run.
+        ClearExtraDiseaseSlots(&g->world, cell);
         SaveBackwall& b = g->world.MutableBackwall(cell);
         b.elementHash = vacuum_hash;
         b.mass = 0.0f;
@@ -4253,6 +4710,75 @@ void* HandleImmediateMessage(int sim_msg_id, size_t len, const uint8_t* msg) {
       return nullptr;
     }
 
+    case SimMessageHash::SimData_FreeCells: {
+      // `SimData::FreeGridCells`, reached through Klei's immediate table.
+      // The game sends it from `Grid.FreeGridSpace` when
+      // `ClusterManager.DeleteWorldObjects` deletes a world, which in play is a rocket interior.
+      //
+      // Payload `{width, height, xOffset, yOffset}`, read by structure: `msg_length` is the
+      // MemoryStream's capacity, not the 16 bytes written.
+      //
+      // Two halves, both matched against the game's library by `diffsim --scenario freecells`:
+      //   1. for every cell of the rectangle AND a one-cell ring (padded rows yOffset .. yOffset +
+      //      height + 1, i.e. game yOffset-1 .. yOffset+height, and the same for columns), in
+      //      BOTH grids: element vacuum, mass 0, temperature 0, disease count 0, disease index
+      //      0xFF, radiation 0 -- the six fields `ResizeAndInitializeVacuumCells`' clearing loop
+      //      writes -- and the backwall to vacuum, 0 kg, 0 K. Unlike that message there is no
+      //      Unobtanium ring: the ring is vacuumed too.
+      //   2. `World::RemoveWorldOffset` -- the matching world is unregistered.
+      // Once unhandled: the freed interior's matter
+      // stayed in the sim, and every later world's index read one world off until the next load.
+      int32_t v[4] = {0, 0, 0, 0};
+      if (len < sizeof(v)) {
+        NoteUnknown(sim_msg_id, len);
+        return nullptr;
+      }
+      memcpy(v, msg, sizeof(v));
+      const int32_t rw = v[0], rh = v[1], rx = v[2], ry = v[3];
+      const uint16_t vacuum = g->elements.VacuumIndex();
+      constexpr int32_t kVacuumHash = 758759285;
+      const int32_t vacuum_hash = g->elements.HasHash(kVacuumHash) ? kVacuumHash : 0;
+      // Klei's bounds are `< height + 2` and `< width + 2` from zero, so a zero size still walks
+      // the two-cell ring strip and a size below -1 walks nothing; these bounds do the same.
+      for (int32_t y = ry - 1; y <= ry + rh; ++y) {
+        if (y < 0 || y >= g->world.GameHeight()) continue;
+        for (int32_t x = rx - 1; x <= rx + rw; ++x) {
+          if (x < 0 || x >= g->world.GameWidth()) continue;
+          const size_t game =
+              static_cast<size_t>(y) * g->world.GameWidth() + static_cast<size_t>(x);
+          const size_t cell = g->world.Padded(game);
+          g->world.MarkProjectDirty(cell);
+          g->world.TouchSubstance(cell);
+          // A world-init write, charged as `ResizeAndInitializeVacuumCells`' clear is: whatever
+          // the cell held leaves the sim here, which is exactly the deletion Klei performs.
+          const double init_before = GridCellEnergy(g->world, g->elements, cell);
+          const float init_mass_before = g->world.Phase(cell).mass;
+          PhaseEntry& p = g->world.Phase(cell);
+          g->world.PayloadZero(cell);
+          p.element = vacuum;
+          p.mass = 0.0f;
+          p.temperature = 0.0f;
+          g->world.NoteWorldInitEnergy(GridCellEnergy(g->world, g->elements, cell) - init_before);
+          g->world.NoteWorldInit(-init_mass_before);
+          g->world.MutableDiseaseIdx(cell) = 0xFF;
+          SaveDisease& d = g->world.MutableDisease(cell);
+          d.diseaseHash = 0;
+          d.count = 0;
+          ClearExtraDiseaseSlots(&g->world, cell);
+          g->world.SetRadiation(cell, 0.0f);
+          SaveBackwall& b = g->world.MutableBackwall(cell);
+          b.elementHash = vacuum_hash;
+          b.mass = 0.0f;
+          b.temperature = 0.0f;
+          // `buffers.previous` is deliberately NOT reset, unlike the Resize handler above: Klei
+          // announces every cell the free un-solidifies -- `freecells` measured `solidInfo` 25
+          // (the 24-cell Unobtanium ring and the granite inside), and a reset here reported 0.
+        }
+      }
+      g->world.RemoveWorldOffset(World::WorldOffset{rx, ry, rw, rh});
+      return nullptr;
+    }
+
     case SimMessageHash::DefineWorldOffsets: {
       // `DefineWorldOffsets`: an int32 count, then four int32s per entry into
       // a 16-byte `SimData::WorldOffsetData`. The sim keeps them for one reason we know of —
@@ -4283,6 +4809,7 @@ void* HandleImmediateMessage(int sim_msg_id, size_t len, const uint8_t* msg) {
       if (w > 0 && h > 0) {
         g->world.Allocate(w, h);
         g->buffers.Allocate(g->world.GameCount());
+        ResetHydroState();  // hydrostatics: a new world has no field and a fresh census
         g->textures.Allocate(g->world.GameCount());
         g->first_frame = true;
         g->pipelined = false;
@@ -4320,6 +4847,7 @@ void* HandleImmediateMessage(int sim_msg_id, size_t len, const uint8_t* msg) {
         return nullptr;
       }
       g->buffers.Allocate(g->world.GameCount());
+      ResetHydroState();  // hydrostatics: a new world has no field and a fresh census
       g->textures.Allocate(g->world.GameCount());
       g->first_frame = true;
       g->pipelined = false;
@@ -4372,6 +4900,7 @@ void* HandleImmediateMessage(int sim_msg_id, size_t len, const uint8_t* msg) {
       // from a state the run never held.
       if (!is_restore) LoadTimeStateTransitions(&g->world, g->elements);
       g->buffers.Allocate(g->world.GameCount());
+      ResetHydroState();  // hydrostatics: a new world has no field and a fresh census
       g->textures.Allocate(g->world.GameCount());
       g->first_frame = true;
       g->pipelined = false;
@@ -4527,6 +5056,17 @@ void* HandleImmediateMessage(int sim_msg_id, size_t len, const uint8_t* msg) {
       if (out == nullptr) return nullptr;
       g->game_frame = out;
       g->game_frame_cells = g->world.GameCount();
+      // Here and not in the frame: `Report` calls into the game, and the frame may be on the
+      // worker. The frame that set this has finished by the time its output is in hand.
+      if (g->disease_slot_note) {
+        g->disease_slot_note = false;
+        char note[224];
+        snprintf(note, sizeof(note),
+                 "load dropped %d saved extra disease slot(s) and restored %d: the multi-disease "
+                 "policy was off at the first frame, or the cell or its disease had changed",
+                 g->world.DroppedDiseaseSlots(), g->world.InstalledDiseaseSlots());
+        Report(note);
+      }
       // A message sent during this tick takes effect one frame later: the next frame drains
       // `active`, and `active` is what `queue` held when the frame before it was collected.
       // Same rotation as before, one thread further out.
@@ -4590,7 +5130,7 @@ __declspec(dllexport) uint8_t* SIM_BeginSave(int* size, int x, int y) {
     if (size) *size = 0;
     return nullptr;
   }
-  g->save_blob = EncodeSaveBlob(g->world.ToBlob(x, y, g->elements));
+  g->save_blob = EncodeSaveBlob(g->world.ToBlob(x, y, g->elements, g->diseases));
   if (size) *size = static_cast<int>(g->save_blob.size());
   return g->save_blob.data();
 }
@@ -4643,6 +5183,97 @@ __declspec(dllexport) int32_t SIM_DebugEffervescenceCensus(double* out, int32_t 
     for (int32_t i = 0; i < k; ++i) out[i] = e.census[i];
   }
   return n;
+}
+
+// Also not part of Klei's ABI: hydrostatics' census (`HydroState::census`, sim/hydro_state.h),
+// in `ext::kHydroCensus*` order. The same discoverable-size contract as the effervescence census
+// above: returns the field count ALWAYS and copies min(capacity, count). 0 with no sim.
+__declspec(dllexport) int32_t SIM_DebugHydrostaticCensus(double* out, int32_t capacity) {
+  if (!g) return 0;
+  WaitIdle();
+  const int32_t n = ext::kHydroCensusFields;
+  if (out != nullptr && capacity > 0) {
+    const int32_t k = capacity < n ? capacity : n;
+    for (int32_t i = 0; i < k; ++i) out[i] = Hydro().census[i];
+  }
+  return n;
+}
+
+// Also not part of Klei's ABI: liquid layer L1's census (`MixturePhaseTotals`, sim/mixture_phase.h),
+// in `ext::kMixturePhaseCensus*` order. The same discoverable-size contract as the two censuses
+// above: returns the field count ALWAYS and copies min(capacity, count). 0 with no sim.
+__declspec(dllexport) int32_t SIM_DebugMixturePhaseCensus(double* out, int32_t capacity) {
+  if (!g) return 0;
+  WaitIdle();
+  const int32_t n = ext::kMixturePhaseCensusFields;
+  if (out != nullptr && capacity > 0) {
+    const MixturePhaseTotals& t = g->mixture_phase_totals;
+    double f[ext::kMixturePhaseCensusFields] = {};
+    f[ext::kMixturePhaseCensusCondensedKg] = t.condensed_kg;
+    f[ext::kMixturePhaseCensusCondensedGasKJ] = t.condensed_gas_kj;
+    f[ext::kMixturePhaseCensusCondensedLiquidKJ] = t.condensed_liquid_kj;
+    f[ext::kMixturePhaseCensusLatentKJ] = t.latent_kj;
+    f[ext::kMixturePhaseCensusRefusedKg] = t.refused_kg;
+    f[ext::kMixturePhaseCensusDrops] = static_cast<double>(t.drops);
+    const int32_t k = capacity < n ? capacity : n;
+    for (int32_t i = 0; i < k; ++i) out[i] = f[i];
+  }
+  return n;
+}
+
+// hydrostatics' readers, phase H3 (contracts in abi/sim_ext_api.h). `WaitIdle()` because the
+// kernel writes the field on the worker. Both gate on the LIVE tunable rather than on the field
+// being sized, because switching the mode off leaves the last field in place and nothing would
+// ever clear it: a reader would see the frozen pressure of a pond that has since drained.
+// Copied per game cell rather than pointed at, as `SIM_ExtCopySunBeam` is.
+__declspec(dllexport) int32_t SIM_ExtCopyHydroPressure(float* out, int32_t capacity) {
+  WaitIdle();
+  if (!g) return -1;
+  const World& w = g->world;
+  const int32_t n = static_cast<int32_t>(w.GameCount());
+  if (out == nullptr || capacity < n || n <= 0) return n;
+  const std::vector<float>& p = Hydro().pressure;
+  if (g_tunables.hydrostatics_enabled == 0 || p.size() != w.PaddedCount()) {
+    memset(out, 0, static_cast<size_t>(n) * sizeof(float));
+    return n;
+  }
+  for (const CellWalk cw : w.GameCells()) out[cw.game] = p[cw.padded];
+  return n;
+}
+
+// One cell of the same field, with its segment. The segment length is counted here rather than
+// stored: a segment is a maximal vertical run, so two segments in one column never touch, and
+// walking up and down while the neighbour is in SOME segment stays inside this one.
+__declspec(dllexport) int32_t SIM_ExtHydroProbe(int32_t cell, OniHydroProbe* out) {
+  if (out == nullptr) return -1;
+  WaitIdle();
+  if (!g) return -1;
+  *out = OniHydroProbe{};
+  const World& w = g->world;
+  const HydroState& h = Hydro();
+  if (g_tunables.hydrostatics_enabled == 0 || !w.ValidGameCell(cell) ||
+      h.surface.size() != w.PaddedCount()) {
+    return 0;
+  }
+  const size_t c = w.Padded(static_cast<size_t>(cell));
+  if (!(h.surface[c] >= 0.0f)) return 0;
+  const size_t pw = static_cast<size_t>(w.PaddedWidth());
+  const size_t total = w.PaddedCount();
+  int32_t count = 1;
+  for (size_t u = c + pw; u < total && h.surface[u] >= 0.0f; u += pw) ++count;
+  for (size_t d = c; d >= pw && h.surface[d - pw] >= 0.0f; d -= pw) ++count;
+  out->pressurePa = h.pressure[c];
+  out->surfaceLevel = h.surface[c];
+  out->confined = h.confined[c];
+  out->segmentCells = count;
+  // The total local pressure, by the effervescence rule and through its own helper.
+  FizzLocal local;
+  if (FizzLocalAt(w, w.EffervescenceConfig(), g->elements, c, g->world.DissolvedMassData(),
+                  &local)) {
+    out->localPa = local.pressure_pa;
+    out->capKind = static_cast<int32_t>(local.cap);
+  }
+  return 1;
 }
 
 // Also not part of Klei's ABI, and the getter half of `ext::kSetStableTicks`. Returns the
@@ -5182,7 +5813,12 @@ __declspec(dllexport) int SIM_DebugSetEnergyLedger(int enabled) {
 // landed, field 12 what was refused, and the held remainder sits between them until a later
 // payment lands it, so adding it to the stock without also adding its delta to the inflows would
 // read the carry as drift. Zero unless the row is or has been on: switching the row off leaves
-// what is held where it is, and the carry is not saved.
+// what is held where it is. The carry is saved (v21), and a load puts the stock back to its sum.
+//
+// Fields 41..44 are kModifyMixtureCellEnergy's: what a payment's own
+// cell could not take, by reason (41 under the mass floor or no heat capacity, 42 cut by the
+// temperature clamp), and where that went instead (43 landed in gas neighbours, also in field 11;
+// 44 held in the cell's carry, also in field 40). 41 and 42 are diagnostic and in no sum.
 //
 // Fields 0..3 walk their containers and are the only ones that cost anything. The rest are
 // counters the sim keeps as it goes, one per call site that moves energy across the boundary
@@ -5191,7 +5827,7 @@ __declspec(dllexport) int SIM_DebugSetEnergyLedger(int enabled) {
 // by construction and proves nothing (World::Ledger's "per call site, not per cause" note).
 __declspec(dllexport) int SIM_DebugEnergyLedger(double* out, int count) {
   WaitIdle();
-  const int fields = 41;
+  const int fields = 45;
   if (!out || !g) return fields;
 
   double building = 0.0;
@@ -5238,7 +5874,9 @@ __declspec(dllexport) int SIM_DebugEnergyLedger(double* out, int count) {
                             l.transition_ore,       l.absorbed_from_environment,
                             l.atmosphere_boundary,  l.cell_radiated_to_environment,
                             l.dissolved_surface,
-                            g->world.CellEnergyCarryHeld()};
+                            g->world.CellEnergyCarryHeld(),
+                            l.oniz_unlanded_mass,   l.oniz_unlanded_clamp,
+                            l.oniz_handed,          l.oniz_carried};
   const int n = count < fields ? count : fields;
   for (int i = 0; i < n; ++i) out[i] = v[i];
   return fields;
@@ -5537,6 +6175,44 @@ __declspec(dllexport) int32_t SIM_RoomAggregate(int32_t cellIdx, OniRoomAggregat
   return gas::ComputeRoomAggregate(g->world, g->elements, g->vf_rooms, room, out) ? 1 : 0;
 }
 
+// A ROOM HANDED TO THE MIXTURE WITH ITS GAS, ON REQUEST. The same `PromoteRoomAndAbsorbGas` the blocked-add policy runs, but asked
+// for by a caller BEFORE it sends gas, rather than reached only when Klei's `AddGas` finally finds
+// an add it cannot place.
+//
+// WHY THE BLOCKED PATH ALONE WAS NOT ENOUGH (seen in campfire tests): a
+// different gas added to a vanilla gas cell is NOT blocked when `DisplaceGasFromDrain` can move
+// the resident into a neighbour, and in a room of one gas it nearly always can. So a burn's
+// entrained shares (~0.1 g each, at the flame's temperature) each evicted their cell's whole 80 g
+// of air into the next cell and took the cell over; the room was promoted only later, by some add
+// that did find itself blocked, and absorbed grams of 5000 K gas in the fire's cells beside
+// doubled air outside them. Stationeers has no such step -- `GasMixture.Add` mixes into the cell's
+// one mixture and never evicts -- and a caller that promotes first gets
+// the same: every later add to the room takes `MixGasIntoPromotedCell`, blended by heat capacity.
+//
+// SYNCHRONOUS, under the same `WaitIdle()` barrier as the read exports beside it: the promotion
+// has happened when this returns, so gas the caller queues next (ModifyCell, drained on a later
+// frame) lands in a promoted room. It is not a message for exactly that reason -- a queued
+// promotion races the caller's own queued adds. Vanilla's published grid shows the absorbed gas
+// for one more frame (the GameDataUpdate lag every promotion has), so a caller that reads
+// `Grid.Mass` to decide whether to call should expect, and tolerate, one redundant call.
+//
+// Returns 1 when it promoted the room now (`*outMovedKg`, when given, is the vanilla gas it moved
+// into the mixture), 0 when the room was already promoted (nothing touched, `*outMovedKg` = 0),
+// -1 when there is no room to promote: no world, an invalid cell, or a cell in no room (solid).
+// Cost is one barrier plus O(cells in the room) the first time, one barrier after that.
+__declspec(dllexport) int32_t SIM_PromoteRoomWithGas(int32_t cellIdx, float* outMovedKg) {
+  WaitIdle();
+  if (outMovedKg) *outMovedKg = 0.0f;
+  if (!g || !g->world.Allocated() || !g->world.ValidGameCell(cellIdx)) return -1;
+  const size_t cell = g->world.Padded(static_cast<size_t>(cellIdx));
+  const int32_t room = CurrentRoomOf(cell);
+  if (room < 0) return -1;
+  if (gas::IsRoomOwned(g->vf_rooms, room)) return 0;
+  const float moved = gas::PromoteRoomAndAbsorbGas(g->world, g->elements, g->vf_rooms, room);
+  if (outMovedKg) *outMovedKg = moved;
+  return 1;
+}
+
 // A grid raycast: sim/raycast.h, which runs Klei's own
 // radiation ray walk with a stop condition added. Batched because its callers are sensors and
 // beams, which come in dozens per tick, and each ray is only O(length) -- the barrier and the
@@ -5736,6 +6412,18 @@ __declspec(dllexport) float SIM_GasPressure(int32_t cellIdx) {
   const size_t cell = g->world.Padded(static_cast<size_t>(cellIdx));
   if (g->world.GasOccupiedMask(cell) == 0) return -1.0f;
   return gas::CellPressure(g->world, g->elements, cell);
+}
+
+// The mixture cell's one shared temperature (world.h: a mixture cell has one temperature, held
+// in its PhaseEntry), which the game's grid cannot show: a promoted cell reads vacuum there.
+// For mixture condensation: a relative humidity is p_i / P_sat(T), and the T it needs is this one.
+// The same refusals as SIM_GasPressure: -1 for no sim, a bad cell, or a cell with no mixture.
+__declspec(dllexport) float SIM_GasTemperature(int32_t cellIdx) {
+  WaitIdle();
+  if (!g || !g->world.Allocated() || !g->world.ValidGameCell(cellIdx)) return -1.0f;
+  const size_t cell = g->world.Padded(static_cast<size_t>(cellIdx));
+  if (g->world.GasOccupiedMask(cell) == 0) return -1.0f;
+  return g->world.Phase(cell).temperature;
 }
 
 // Not part of Klei's ABI, not a debug export: the same PV=nRT/V physics as SIM_GasPressure
@@ -6079,6 +6767,42 @@ __declspec(dllexport) int32_t SIM_ExtReadCellProperty(int32_t cellIdx, int32_t p
   WaitIdle();
   const size_t cell = g->world.Padded(static_cast<size_t>(cellIdx));
   return g->world.ExtCells().Read(propertyIdx, cell, component, outBits) ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------------------
+// ext::kSetMultiDiseasePolicy: the two reads the ABI header has specified since the policy
+// landed.
+//
+// THEY WERE DOCUMENTED AND NOT IMPLEMENTED, which is the failure mode `check-ext-api-header.sh`
+// exists for and the one case it cannot see: `abi/sim_abi_ext.h` described both in prose while
+// `abi/sim_ext_api.h` never DECLARED either, so the C header and the DLL agreed -- on a surface
+// neither of them had. The managed half needs them (`OniFramework.MultiDisease.SlotCount` and
+// `TryReadCell`), and a P/Invoke to a missing entry point is a surface that fails at the
+// consumer's first call rather than at ours.
+
+// How many diseases a cell can hold right now: `kDiseaseSlots` with the policy on, 1 with it
+// off. A caller sizes the buffer it passes below from this rather than compiling the constant
+// in, which is what lets the count change without a MAJOR bump.
+__declspec(dllexport) int32_t SIM_ExtMultiDiseaseSlots() {
+  if (!g) return 1;
+  WaitIdle();
+  return static_cast<int32_t>(g->world.DiseaseSlotCount());
+}
+
+// Every disease one cell holds, DOMINANT FIRST -- which is invariant (b), not a sort done here.
+// Returns how many the cell has, which MAY EXCEED `max`: the return value sizes the buffer, it
+// does not report the copy, the same shape `SIM_ExtElementAttributeKeys` has. 0 for a clean
+// cell, an out-of-range cell, or no sim, all three of which mean "there is nothing to read".
+//
+// The loop stops at the first empty slot on the strength of invariant (a) -- slot 0 empty
+// implies every slot empty -- which is the same single compare the pair sweep's clean-cell skip
+// is built on. A `nullptr` buffer is legal and counts without copying, so a caller can ask how
+// big a buffer it needs before it has one.
+__declspec(dllexport) int32_t SIM_ExtReadCellDiseases(int32_t cellIdx, ext::ExtCellDisease* out,
+                                                      int32_t max) {
+  if (!g || !g->world.ValidGameCell(cellIdx)) return 0;
+  WaitIdle();
+  return ReadCellDiseases(g->world, g->world.Padded(static_cast<size_t>(cellIdx)), out, max);
 }
 
 // ---------------------------------------------------------------------------------------

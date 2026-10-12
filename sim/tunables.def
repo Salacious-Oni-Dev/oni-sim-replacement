@@ -331,3 +331,92 @@ TUNABLE(TransitionOreMinKg, transition_ore_min_kg, float, 0x3A83126F, 0.0f, 1.0e
 // next payment. Off is Klei's arithmetic, bit for bit.
 TUNABLE(CellEnergyCarry, cell_energy_carry, int32_t, 0, 0, 1, Building, OURS,
         "1 = ModifyCellEnergy carries each cell's float-rounding remainder into its next payment (0).")
+// liquid hydrostatics, phase H1 (sim/hydrostatic.h). Off by default, and with the switch at 0
+// no other row below is read, so a stock table runs exactly what it ran before these rows.
+TUNABLE(HydrostaticsEnabled, hydrostatics_enabled, int32_t, 0, 0, 1, Liquid, OURS,
+        "1 = incompressible liquid with depth pressure (StepHydrostatic); 0 = vanilla (0).")
+// q = C * dI * dt * (viscosity / reference). Calibrated so one metre of water head across a
+// one-metre face moves Torricelli's rho * sqrt(2 g h) = 4.43 t/s before the caps
+// (4429 kg/s / 9810 Pa). The viscosity cap and the levelling limit bind long before that.
+TUNABLE(HydroConductance, hydro_conductance, float, 0x3EE7357F, 0.0f, 100.0f, Liquid, OURS,
+        "Liquid face conductance, kg per Pa per second at the reference viscosity (0.4516).")
+TUNABLE(HydroViscosityReference, hydro_viscosity_reference, float, 0x42FA0000, 1.0f, 100000.0f,
+        Liquid, OURS,
+        "Element viscosity the conductance is quoted at (125, water's): C scales by visc/ref.")
+TUNABLE(HydroLevelShare, hydro_level_share, float, 0x3EAAAAAB, 0.0f, 1.0f, Liquid, OURS,
+        "Share of the levelling mass one face may move per substep (1/3, Stationeers' 1/(n+1)).")
+TUNABLE(HydroMinFlowKg, hydro_min_flow_kg, float, 0x3A83126F, 0.0f, 1000.0f, Liquid, OURS,
+        "A hydrostatic face transfer under this mass is dropped (0.001 kg).")
+// Phase H2. With the solver at 1
+// the face pass is ONE implicit solve per connected body: backward Euler on the segment graph, so
+// a body levels in a few substeps at any depth and never overshoots, and a CONFINED segment's top
+// pressure comes out of the same solve. At 0 it is H1's explicit pair pass, bit for bit.
+TUNABLE(HydroSolver, hydro_solver, int32_t, 1, 0, 1, Liquid, OURS,
+        "0 = H1 explicit pair levelling; 1 = H2 implicit solve per connected body (1).")
+TUNABLE(HydroSolveTolKg, hydro_solve_tol_kg, float, 0x3A83126F, 0.0f, 1000.0f, Liquid, OURS,
+        "A body's solve stops when no segment's mass balance is off by more than this (0.001 kg).")
+TUNABLE(HydroSolveMaxIters, hydro_solve_max_iters, int32_t, 200, 1, 100000, Liquid, OURS,
+        "Conjugate-gradient iterations one body's solve may take per substep (200).")
+// A sealed, full body has no free surface to take volume, so overfill in it is compression:
+// P = K * (overfill volume) / (body volume). 2.2 GPa is water's.
+TUNABLE(HydroBulkModulus, hydro_bulk_modulus, float, 0x4F032156, 1000.0f, 1.0e11f, Liquid, PHYS,
+        "Bulk modulus of a sealed liquid body, Pa (2.2e9, water's).")
+// A confined top may not go below -p_ref gauge (water's ~10.3 m siphon limit), and
+// with the mode on effervescence reads a confined column at p_ref + P_c + its own head.
+TUNABLE(HydroReferencePa, hydro_reference_pa, float, 0x47C5E680, 0.0f, 1.0e7f, Liquid, PHYS,
+        "Reference pressure for the siphon floor and confined effervescence, Pa (101325).")
+// Klei caps a liquid face at the element's viscosity per substep. Under the implicit solve that
+// cap would be the only speed limit, so it is off by default (owner, D-H2-1).
+TUNABLE(HydroFaceCap, hydro_face_cap, int32_t, 0, 0, 1, Liquid, OURS,
+        "1 = cap each implicit face transfer at the element's viscosity, as Klei does (0).")
+// Liquid layer: a mixture species whose partial pressure is above its saturation pressure condenses
+// into a falling-liquid record (the falling-liquid hand-off), its latent heat going into the cell's shared
+// temperature. At 0 a mixture-owned cell never condenses, as in earlier builds.
+TUNABLE(MixtureCondensation, mixture_condensation, int32_t, 1, 0, 1, Mixture, OURS,
+        "1 = mixture species condense into falling liquid by partial pressure (1).")
+TUNABLE(MixtureDropMinKg, mixture_drop_min_kg, float, 0x3C23D70A, 0.0f, 1000.0f, Mixture, OURS,
+        "A condensation under this mass is held in the gas until it grows past it (0.01 kg).")
+// THERMAL GAS. At 1, `StepGasPressure`'s same-element flow is driven by the
+// ideal-gas pressure difference, m*T for one element in a 1 m^3 cell, instead of the mass
+// difference, so hot gas expands into cooler gas of its own kind. Between two cells at the
+// SAME temperature the kernel takes Klei's own expression, so an isothermal world runs exactly
+// what mode 0 runs. At 0 nothing reads it.
+TUNABLE(GasThermalModel, gas_thermal_model, int32_t, 0, 0, 1, Gas, OURS,
+        "1 = gas flow driven by ideal-gas pressure (m T) instead of mass; 0 = Klei (0).")
+// MIXTURE CONDUCTION. `StepConduction`'s promotion gate refused every pair with an end in a
+// promoted room, so a promoted room exchanged no heat with its walls and its own pond conducted
+// with nothing. At 1 the gate refuses only what the mixture layer itself moves: a mixture-owned
+// cell conducts with a non-owned solid or liquid neighbour over the mixture's own heat capacity,
+// and two non-owned solid or liquid cells conduct as vanilla does even inside a promoted room.
+// At 0 the gate refuses as it did before. A world with no promoted room never reads it.
+TUNABLE(MixtureConduction, mixture_conduction, int32_t, 1, 0, 1, Mixture, OURS,
+        "1 = a promoted room conducts with its walls and its pond; 0 = refused, as older versions did (1).")
+// MIXTURE STIRRING. `MixPair` moves a species only on
+// its partial-pressure difference, so a hot thin cell beside a cold dense one at equal pressure
+// exchanged nothing, and a fire's products sat at thousands of kelvin beside cool room air.
+// `gas::StirPair` is the port of `Atmosphere.MixInWorld`'s take-then-give reduced to one pair:
+// each side gives the share s = 1 - exp(-k dt) (capped at 0.125) of every species to the other,
+// the energy riding with the mass. k = 0.33/s is Stationeers' physical rate on ONI's 1 m cells:
+// MixInWorld's 2/(n+1)^2 per 0.5 s tick over its 2 m cells (Chemistry.GridVolume 8000 L), the
+// same diffusivity at half the spacing (0.16 would match the per-cell rule only). The cap makes 0.67 the
+// largest k that does anything. At 0 nothing stirs and the mixing tick is as before.
+// Rows 147-149, after MixtureConduction (146), in the Alpha 2 batch order.
+TUNABLE(RoomStirRate, room_stir_rate, float, 0x3EA8F5C3, 0.0f, 100.0f, Mixture, OURS,
+        "Stir rate constant k between interior room pairs, per second; 0 = off (0.33).")
+TUNABLE(RoomStirMinDeltaK, room_stir_min_delta_k, float, 0x3C23D70A, 0.0f, 1000.0f, Mixture,
+        OURS, "A pair this close in temperature (K), moving no species over MinTransferMass, rests (0.01).")
+TUNABLE(RoomStirMaxPressureRatio, room_stir_max_pressure_ratio, float, 0x3F99999A, 1.0f, 1000.0f,
+        Mixture, STN, "A pair whose pressure ratio exceeds this is flow, left to MixPair (1.2).")
+// STEPFLOW KEEP-INFLOW. Klei's spawn branch
+// hands a liquid cell to the game as a falling particle at its START mass and then
+// clears the live cell to vacuum, deleting whatever a neighbour poured into it
+// earlier in the same sweep (about 81 kg in one sprinkler test). At 1 the particle is unchanged, bit
+// for bit, and the inflow stays in the cell as the same liquid at the temperature that closes the
+// cell's energy; its germs, extra disease slots and payload stay in the same proportion. At 0
+// the branch is Klei's.
+// DEFAULT 1: the keep-inflow branch is the shipped behaviour, tested live with a sprinkler
+// dousing a box (the box closing to -0.0200 kg). 0 still selects Klei's branch. Headless
+// worlds never take the spawn branch, so diffsim and vftest cannot see the change; stepflowtest
+// pins both modes explicitly and the new default.
+TUNABLE(FlowKeepInflow, flow_keep_inflow, int32_t, 1, 0, 1, Liquid, OURS,
+        "1 = a liquid cell handed over as a falling particle keeps the inflow it took this sweep (1).")

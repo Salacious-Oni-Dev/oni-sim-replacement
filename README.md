@@ -2,6 +2,8 @@
 
 A replacement for `SimDLL.dll`, the native simulation library of Oxygen Not Included.
 
+*Oxygen Not Included: now with actual reasons for the oxygen to be not included.*
+
 It is an independently implemented simulation library focused on behavioral compatibility with
 the game's simulation interfaces and behavior. Its implementation is informed by analysis of the
 shipped game's observable behavior and public interfaces. This repository contains its own
@@ -19,10 +21,27 @@ and the guides, including
 [installing and removing](https://github.com/Salacious-Oni-Dev/oni-sdk-docs/blob/main/guides/installing.md),
 are in [oni-sdk-docs](https://github.com/Salacious-Oni-Dev/oni-sdk-docs).
 
+Mods built on the SDK need one of two framework mods, both in the
+[oni-framework-api](https://github.com/Salacious-Oni-Dev/oni-framework-api) release: a mod that uses
+the replacement simulation library needs `OniFramework` together with `OniFramework.Library`, which
+it is built on; a mod that does not needs only `OniFramework.Library` 1.3 or later, and runs on the
+game's own `SimDLL.dll`.
+
 **Status: alpha.** Interfaces can still change between releases.
 
 **Windows only.** The simulation library is a Windows DLL, so the SDK needs the game's Windows
 version.
+
+## Alpha 2 (current release)
+
+Alpha 2 (`0.1.0-alpha.2`, library version 0.2) adds liquid depth pressure, several diseases per
+cell, an odour field, airborne particulate (smoke), condensation and heat exchange in gas-mixture
+rooms, and an ignition event stream. It makes one change to the game's own behaviour, named in the
+changelog. No Alpha 1 message, export or save layout is removed or changed.
+
+[Changelog](CHANGELOG.md) ·
+[Release notes](https://github.com/Salacious-Oni-Dev/oni-sim-replacement/releases/tag/v0.1.0-alpha.2) ·
+[What is in Alpha 2, and its known limitations](https://github.com/Salacious-Oni-Dev/oni-sdk-docs/blob/main/NEXT-ALPHA.md#alpha-2)
 
 ## What it does
 
@@ -228,6 +247,7 @@ that loads or calls the DLL is not affected by it.
 
 Oxygen Not Included is developed and published by Klei Entertainment. This project is not
 affiliated with or endorsed by Klei.
+How this project follows Klei's modding guidelines, rule by rule: [COMPLIANCE](https://github.com/Salacious-Oni-Dev/oni-sdk-docs/blob/main/COMPLIANCE.md).
 
 Development of this project uses AI coding assistants. All changes are reviewed and released
 by the maintainer.

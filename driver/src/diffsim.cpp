@@ -7968,6 +7968,63 @@ void VacuumRectTick(Backend* s, const Tables& t, const World& w, int tick) {
   s->Send(SimMessageHash::SimData_ResizeAndInitializeVacuumCells, b);
 }
 
+// `SimData::FreeGridCells`, the message the game sends from `Grid.FreeGridSpace`
+// when a world -- in play, a rocket interior -- is deleted. Once unhandled by ours; no
+// scenario had ever sent it.
+//
+// The world is `vacrect`'s warm germy room, and the scenario frees two rectangles that differ in
+// the one way that matters:
+//   * x 4..9, y 5..8 is OPENED first by `ResizeAndInitializeVacuumCells` (tick 3), so it is a
+//     registered world with an Unobtanium ring, then refilled (tick 5) so freeing it has matter
+//     to delete, then FREED (tick 7). That frees a world: its ring goes to vacuum and the room's
+//     oxygen rushes in, and the sunlight the registration turned on says whether the world
+//     offset was erased. The granite plug at tick 9 is `vacrect`'s shadow test, asked of a
+//     rectangle that should no longer be a world.
+//   * x 14..19, y 6..9 was never opened, so its free matches no world offset: the cell clear
+//     alone, with gas, germs and radiation on both the rectangle and its ring to clear.
+// Germ and radiation pockets sit in every zone, plus a control outside all of them, so a clear
+// that reaches too far or not far enough shows up as a cell that differs.
+World FreeCellsWorld(const Tables& t) {
+  World w = VacuumRect(t);
+  w.SetDisease(16, 7, kFoodPoisoning, 500);   // inside the never-opened rectangle
+  w.SetDisease(13, 7, kFoodPoisoning, 500);   // on its ring
+  w.SetDisease(10, 12, kFoodPoisoning, 500);  // outside everything, the second control
+  return w;
+}
+
+void FreeCellsTick(Backend* s, const Tables& t, const World& w, int tick) {
+  if (tick == 1) {
+    SendCellRadiation(s, w.Cell(16, 7), 250.0f);
+    SendCellRadiation(s, w.Cell(13, 7), 250.0f);
+    SendCellRadiation(s, w.Cell(10, 12), 250.0f);
+  }
+  if (tick == 3) {
+    const int32_t v[6] = {24, 16, 6, 4, 4, 5};
+    std::vector<uint8_t> b(reinterpret_cast<const uint8_t*>(v),
+                           reinterpret_cast<const uint8_t*>(v) + sizeof(v));
+    s->Send(SimMessageHash::SimData_ResizeAndInitializeVacuumCells, b);
+  }
+  if (tick == 5) {
+    // Matter in all three phases inside the opened world, for the free to delete.
+    SendModifyCell(s, t, w.Cell(6, 5), kWater, 50.0f, 300.0f);
+    SendModifyCell(s, t, w.Cell(8, 5), kGranite, 800.0f, 300.0f);
+    SendModifyCell(s, t, w.Cell(5, 7), kOxygen, 1.5f, 310.0f);
+  }
+  if (tick == 7) {
+    // `{width, height, xOffset, yOffset}`, padded the way `SimDataFreeCells` sends it: a
+    // MemoryStream's capacity, not the 16 bytes written, so the length is not the payload size.
+    auto free_cells = [s](int32_t width, int32_t height, int32_t x, int32_t y) {
+      const int32_t v[4] = {width, height, x, y};
+      std::vector<uint8_t> b(256, 0);
+      memcpy(b.data(), v, sizeof(v));
+      s->Send(SimMessageHash::SimData_FreeCells, b);
+    };
+    free_cells(6, 4, 4, 5);   // the registered world
+    free_cells(6, 4, 14, 6);  // no world matches
+  }
+  if (tick == 9) SendModifyCell(s, t, w.Cell(6, 7), kGranite, 800.0f, 300.0f);
+}
+
 // Two diseases meeting. `germemit` carried a second disease beside its seeded row, and taking
 // it out removed several cell divergences on its own — so the merge deserves a world where it
 // is the only thing happening.
@@ -8874,6 +8931,9 @@ int main(int argc, char** argv) {
       {"vacrect", &VacuumRect, 0.01,
        "ResizeAndInitializeVacuumCells: a rectangle cleared to vacuum in both grids", nullptr,
        nullptr, 0.2f, &VacuumRectTick},
+      {"freecells", &FreeCellsWorld, 0.01,
+       "SimData_FreeCells: a world's rectangle and ring vacuumed and the world unregistered",
+       nullptr, nullptr, 0.2f, &FreeCellsTick},
       {"germmerge", &GermMerge, 0.01,
        "two diseases meeting: the asymmetric merge, where every strength in the table is 0"},
       {"germgas", &GermGas, 0.01,

@@ -20,6 +20,7 @@
 // interior cell of a room nothing is happening in.
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -30,6 +31,7 @@
 #include "../abi/gas_mixture_abi.h"
 #include "../abi/sim_abi_ext.h"
 #include "gas_mixture.h"
+#include "gas_stir.h"
 #include "world.h"
 
 namespace oni_sim::gas {
@@ -472,6 +474,45 @@ inline void MixRoomPooled(World& w, const ElementTable& table, RoomGraph& g, flo
   for (const auto& pr : g.boundary_pairs) MixRoomPair(w, table, g, pr.a, pr.b, rate);
 }
 
+// The stir over every PROMOTED room's interior pairs. Boundary pairs
+// are not stirred: a room's edge to the outside belongs to MixPair and to mixture conduction, and
+// conduction takes only pairs with exactly one mixture-owned end, so no pair is counted twice.
+//
+// UNLIKE MixRoomPooled THIS DOES NOT SKIP SLEEPING CELLS OUTRIGHT, and that is the point of it.
+// Sleep is earned by producing no dirty flag, and an equal-pressure hot pocket gives MixPair no
+// transfer, so before the stir existed such a pocket went to sleep hot (a sprinkler test's bulb,
+// and a room whose awake_count reached 0 with the pocket in it). Skipping
+// it here would leave it there. So:
+//   * a room is skipped only when it is not promoted;
+//   * a pair with an awake end is stirred as usual (StirPair applies the settled floor itself);
+//   * a pair with BOTH ends asleep costs two temperature reads and is stirred only when they
+//     differ by more than RoomStirMinDeltaK. A composition difference at equal temperature is
+//     a partial-pressure difference, which MixPair's own wake path handles.
+// A real stir wakes both ends through RoomOnCellWoke, so awake_count stays exact.
+inline void StirRoomPooled(World& w, const ElementTable& table, RoomGraph& g, float share,
+                           const Tunables& tun = g_tunables) {
+  if (!(share > 0.0f)) return;
+  const float floor_k = tun.room_stir_min_delta_k;
+  for (int32_t r = 0; r < g.RoomCount(); ++r) {
+    if (!IsRoomOwned(g, r)) continue;
+    const size_t begin = g.interior_room_start[static_cast<size_t>(r)];
+    const size_t end = g.interior_room_start[static_cast<size_t>(r) + 1];
+    for (size_t i = begin; i < end; ++i) {
+      const size_t a = g.interior_pairs[i].a;
+      const size_t b = g.interior_pairs[i].b;
+      const bool a_was_asleep = w.GasSleeping(a) != 0;
+      const bool b_was_asleep = w.GasSleeping(b) != 0;
+      if (a_was_asleep && b_was_asleep &&
+          !(std::fabs(w.Phase(a).temperature - w.Phase(b).temperature) > floor_k)) {
+        continue;
+      }
+      if (!StirPair(w, table, a, b, share, tun)) continue;
+      if (a_was_asleep) RoomOnCellWoke(g, a);
+      if (b_was_asleep) RoomOnCellWoke(g, b);
+    }
+  }
+}
+
 // One full mixing tick: reset dirty, run MixRoomPooled, then apply the sleep policy (a cell
 // that produced no dirty flag for `sleep_threshold` consecutive ticks is parked; MixPair/
 // MixRoomPair wake one immediately on a real transfer — see gastest.cpp's benchmark comments
@@ -482,10 +523,17 @@ inline void MixRoomPooled(World& w, const ElementTable& table, RoomGraph& g, flo
 // need this exact sequence; kept here as one function so the two can never quietly diverge in
 // behavior — the benchmark's measured numbers are only meaningful if they measure what
 // actually ships.
+//
+// `stir_share` is the stir's per-tick share, `StirShare(RoomStirRate, tick
+// seconds)`; it runs after MixRoomPooled (pressure first, then the stir over the result) and
+// before the sleep policy, so a room still stirring cannot sleep. At its default of 0 the tick
+// is exactly the unstirred one, which is what gastest's benchmarks call.
 inline void TickRoomPooledMixing(World& w, const ElementTable& table, RoomGraph& g, float rate,
-                                  std::vector<uint8_t>& stable, int sleep_threshold) {
+                                  std::vector<uint8_t>& stable, int sleep_threshold,
+                                  float stir_share = 0.0f) {
   for (size_t c = 0; c < w.GameCount(); ++c) w.MutableGasDirty(w.Padded(c)) = 0;
   MixRoomPooled(w, table, g, rate);
+  if (stir_share > 0.0f) StirRoomPooled(w, table, g, stir_share);
   for (size_t c = 0; c < w.GameCount(); ++c) {
     const size_t p = w.Padded(c);
     if (w.GasDirty(p)) {

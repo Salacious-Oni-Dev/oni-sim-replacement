@@ -118,12 +118,17 @@ class CellEnergyCharge {
 };
 
 // `ClearCellDisease` (`CellAccessor::ClearDisease`) lives in `physics.h`, beside
-// `ModifyCellDiseaseCount`, since the off-gas path needs it too.
+// `ModifyCellDiseaseCount`, since the off-gas path needs it too. It clears every disease slot.
 
 // `CellAccessor::SetDisease`. Overwrites rather than merges, and resets the
 // infestation age and the growth remainder with it.
 inline void SetCellDisease(const CellModContext& cm, size_t cell, uint8_t idx, int32_t count) {
   World* w = cm.w;
+  // Class 2 of the slot audit in `disease.h`, and it goes FIRST: this overwrites rather than
+  // merges, so whatever the cell held stops existing -- including the diseases a vanilla
+  // reader could not see. Clearing after the write would be the same thing here, but the
+  // order is the one that reads correctly if a merge is ever added.
+  ClearExtraDiseaseSlots(w, cell);
   w->MutableDiseaseIdx(cell) = idx;
   w->MutableDisease(cell).count = count;
   w->MutableDisease(cell).diseaseHash = idx == 0xFF ? 0 : cm.diseases->HashOf(idx);
@@ -209,6 +214,9 @@ inline bool DisplaceLiquidSimple(const CellModContext& cm, size_t cell, uint16_t
     // Layer C: each taker gets an equal share of the liquid, so an equal share of what it
     // carries -- 1/(n-i) of what is still here, which is 1/n of the original every time.
     w->PayloadMove(cell, c, 1.0f / static_cast<float>(n - i));
+    // Odour: the same split for a gas-carried amount. A cell is liquid or gas, so at
+    // most one of the two lists holds anything here and the other call is its gate returning.
+    w->GasPayloadMove(cell, c, 1.0f / static_cast<float>(n - i));
     // Charged on its own, outside the merge above: this write changes the specific heat
     // capacity under mass that has already been added, so the cell's energy moves with no
     // mass moving at all.
@@ -308,13 +316,22 @@ inline bool DoOverfullDisplace(const CellModContext& cm, size_t cell) {
     cells[above].temperature = cells[cell].temperature;
     cells[above].element = cells[cell].element;
     SetCellDisease(cm, above, w->DiseaseIdx(cell), germs);
-    // What the liquid carries goes with it, in proportion.
+    // ext::kSetMultiDiseasePolicy: the same share of the cell's other diseases, merged into
+    // the cell above after `SetCellDisease` has written its slot 0.
+    ExtraGerms up_extra;
+    LoadExtraGermsLive(*w, cell, &up_extra);
+    int32_t up_extra_share[ext::kDiseaseSlots - 1];
+    ShareExtraGerms(up_extra, share / source, up_extra_share);
+    if (cm.diseases != nullptr) DeliverExtraGerms(w, *cm.diseases, above, up_extra, up_extra_share);
+    PayExtraGerms(w, cell, up_extra, up_extra_share);
+    // Layer C: what the liquid carries goes with it, in proportion.
     w->PayloadMove(cell, above, share / source);
     w->TouchSubstance(above);
     cells[cell].mass -= share;
   }
   w->MutableDisease(cell).count -= germs;
-  if (w->Disease()[cell].count <= 0) ClearCellDisease(w, cell);
+  // Slot 0 only: the cell keeps its liquid, so its other diseases stay (class 1).
+  if (w->Disease()[cell].count <= 0) ClearCellDiseaseSlot0(w, cell);
   return true;
 }
 

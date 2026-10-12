@@ -152,23 +152,26 @@ enum OniExtMessageId {
   ONI_MSG_REGISTER_FIELD                = 0x4F4E494F, /* "ONIO" immediate; returns the idx */
   ONI_MSG_SET_FIELD_SOURCE              = 0x4F4E4950, /* "ONIP" */
   ONI_MSG_SET_PAYLOAD_MIXING            = 0x4F4E4951, /* "ONIQ" */
-  /* "ONIR" (0x4F4E4952) is reserved for a message not in this release. */
+  ONI_MSG_SET_MULTI_DISEASE_POLICY      = 0x4F4E4952, /* "ONIR" */
   ONI_MSG_SET_DISSOLVED_TINT            = 0x4F4E4953, /* "ONIS" */
-  /* "ONIT" (0x4F4E4954) is reserved for a message not in this release. */
+  ONI_MSG_SET_PAYLOAD_DECAY             = 0x4F4E4954, /* "ONIT" */
   ONI_MSG_SET_EFFERVESCENCE             = 0x4F4E4955, /* "ONIU" */
   ONI_MSG_SET_TUNABLE                   = 0x4F4E4956, /* "ONIV" immediate; returns a result */
   ONI_MSG_SET_VISIBILITY_STATE          = 0x4F4E4957, /* "ONIW" checkpoint; immediate */
   ONI_MSG_SET_LOAD_IS_RESTORE           = 0x4F4E4958, /* "ONIX" checkpoint; immediate; BEFORE Load */
+  ONI_MSG_SET_GAS_PAYLOAD_SETTLE        = 0x4F4E4959, /* "ONIY" */
+  ONI_MSG_MODIFY_MIXTURE_CELL_ENERGY    = 0x4F4E495A, /* "ONIZ" */
+  ONI_MSG_PROMOTE_ROOM_ABSORB           = 0x4F4E495B, /* "ONI[" promote + move the room's gas in */
 
   ONI_MSG_FIRST = ONI_MSG_SET_CELL_THERMAL_MASS_BONUS,
-  ONI_MSG_LAST  = ONI_MSG_SET_LOAD_IS_RESTORE
+  ONI_MSG_LAST  = ONI_MSG_PROMOTE_ROOM_ABSORB
 };
 
 /* Ids inside ONI_MSG_FIRST..ONI_MSG_LAST that this DLL does not define, because another line of
  * development owns them. The published table holds ONI_MSG_LAST - ONI_MSG_FIRST + 1 -
  * ONI_MSG_RESERVED_IDS rows; see `kExtMessageReservedIds` in sim_abi_ext.h for why the gaps are
  * counted rather than hidden. */
-#define ONI_MSG_RESERVED_IDS 2
+#define ONI_MSG_RESERVED_IDS 0
 
 /* -------------------------------------------------------------------------------------
  * ENUMS.
@@ -357,13 +360,45 @@ enum OniExtMessageClass {
  * the GAS for a deposition or a sublimation (vaporization + fusion). Read by the planetary latent
  * accumulator only. An element with no entry contributes nothing to a transition that needs it. */
 #define ONI_ATTR_LATENT_FUSION       "sim.latent_fusion"
+/* Combustion, f32 arity 1 each, unseeded: the auto-ignition temperature, K, and
+ * the least fuel mass a cell must hold, kg, both keyed by the FUEL GAS; and an oxidiser weight,
+ * keyed by the OXIDISER (> 0 means it is one). Inputs of ONI_STREAM_AUTOIGNITION. */
+#define ONI_ATTR_AUTOIGNITION_K      "sim.autoignition_k"
+#define ONI_ATTR_AUTOIGNITION_MIN_KG "sim.autoignition_min_kg"
+#define ONI_ATTR_OXIDISER            "sim.oxidiser"
 #define ONI_STREAM_MESSAGE_REFUSED   "sim.message_refused"
 /* Layer C: gas dissolved in a cell's liquid, kg, f32 arity ONI_DISSOLVED_GAS_LANES, carried by
  * liquid mass. Lane-to-gas assignment is the managed side's content data. */
 #define ONI_PROP_DISSOLVED_MASS      "sim.dissolved_mass"
 #define ONI_DISSOLVED_GAS_LANES      8
+/* Odour: odour, an arbitrary unit, f32 arity ONI_ODOUR_LANES, carried by gas mass,
+ * mixed between gas neighbours and decaying (ONI_MSG_SET_PAYLOAD_DECAY). Arity is fixed. */
+#define ONI_PROP_ODOUR               "sim.odour"
+#define ONI_ODOUR_LANES              3
+#define ONI_ODOUR_FUNK               0
+#define ONI_ODOUR_STINK              1
+#define ONI_ODOUR_ROT                2
+/* Smoke: airborne particulate, kg, f32 arity ONI_PARTICULATE_LANES, carried by gas mass and
+ * CONSERVED (ONI_TRANSPORT_FOLLOWS_GAS_MASS_CONSERVED); it settles into ONI_PROP_DEPOSIT, kg,
+ * the same arity, static on the cell (ONI_MSG_SET_GAS_PAYLOAD_SETTLE). Lane k settles into
+ * deposit lane k. Arity is fixed. */
+#define ONI_PROP_PARTICULATE         "sim.particulate"
+#define ONI_PROP_DEPOSIT             "sim.deposit"
+#define ONI_PARTICULATE_LANES        4
+#define ONI_PARTICULATE_SOOT         0
+#define ONI_PARTICULATE_ASH          1
+#define ONI_PARTICULATE_DUST         2
+#define ONI_PARTICULATE_SPARE        3
 #define ONI_STREAM_LIQUID_PAYLOAD_RELEASED "sim.liquid_payload_released"
 #define ONI_STREAM_LIQUID_PAYLOAD_CONSUMED "sim.liquid_payload_consumed"
+/* Multi-disease (SET_MULTI_DISEASE_POLICY): the germs a consumer took that the vanilla
+ * ConsumedMassInfo has only one diseaseIdx field to name. The dominant disease still goes
+ * out through that struct; these are the others, keyed by the same {kind, id}. */
+#define ONI_STREAM_EXTRA_DISEASE_CONSUMED  "sim.extra_disease_consumed"
+/* Combustion: once per frame that ran a substep, every gas cell above its fuel's
+ * auto-ignition temperature, at or over its minimum mass, with an oxidiser reachable (a
+ * neighbour, or the same promoted-room mixture). Candidates, not burns. OniAutoIgnitionCandidate. */
+#define ONI_STREAM_AUTOIGNITION            "sim.autoignition"
 
 /* -------------------------------------------------------------------------------------
  * MESSAGE PAYLOADS.
@@ -424,6 +459,13 @@ typedef struct OniPromoteRoomMessage {
   int32_t cellIdx;
 } OniPromoteRoomMessage;
 ONI_SIM_STATIC_ASSERT(sizeof(OniPromoteRoomMessage) == 4, "ONI5 layout drift");
+
+/* ONI[. ONI5 with the room's vanilla gas moved into the mixture in the same step,
+ * so the promoted room keeps its air instead of reading empty. Idempotent. */
+typedef struct OniPromoteRoomAbsorbMessage {
+  int32_t cellIdx;
+} OniPromoteRoomAbsorbMessage;
+ONI_SIM_STATIC_ASSERT(sizeof(OniPromoteRoomAbsorbMessage) == 4, "ONI[ layout drift");
 
 /* ONI6. One element falls up: the vertical sign of that element's turn in the liquid flow
  * kernel is inverted. -1 clears the effect. A real physics-kernel change. */
@@ -665,6 +707,35 @@ typedef struct OniSetBlockedGasAddPolicyMessage {
 } OniSetBlockedGasAddPolicyMessage;
 ONI_SIM_STATIC_ASSERT(sizeof(OniSetBlockedGasAddPolicyMessage) == 4, "ONIL layout drift");
 
+/* ONIR. How many diseases one cell may hold. Vanilla stores one uint8 index per cell, so when
+ * two different diseases meet, one of them is destroyed by an asymmetric fight rather than
+ * both surviving. PER_CELL gives a cell ONI_DISEASE_SLOTS independent slots, each with its own
+ * count, growth remainder and infestation age, so each decays on its own temperature band.
+ *
+ * The published diseaseIdx/diseaseCount arrays still report the DOMINANT slot, so nothing that
+ * reads them needs to change. A cell whose slots are full runs vanilla's merge between the
+ * newcomer and the weakest resident, so overflow degrades to exactly today's behaviour.
+ * Not saved; send once per session. */
+typedef enum OniMultiDiseasePolicy {
+  ONI_MULTI_DISEASE_VANILLA   = 0,
+  ONI_MULTI_DISEASE_PER_CELL  = 1
+} OniMultiDiseasePolicy;
+
+typedef struct OniSetMultiDiseasePolicyMessage {
+  int32_t policy; /* OniMultiDiseasePolicy; any other value is refused */
+} OniSetMultiDiseasePolicyMessage;
+ONI_SIM_STATIC_ASSERT(sizeof(OniSetMultiDiseasePolicyMessage) == 4, "ONIR layout drift");
+
+/* One disease a cell holds, as SIM_ExtReadCellDiseases returns it. Dominant first. Read the
+ * slot count from SIM_ExtMultiDiseaseSlots rather than compiling one in -- it is not an ABI
+ * constant and is allowed to change without a MAJOR bump. */
+typedef struct OniExtCellDisease {
+  int32_t diseaseIdx; /* table index; never 0xFF in a returned row */
+  int32_t count;      /* germs */
+  int32_t infest;     /* substeps held, saturating at 254 */
+} OniExtCellDisease;
+ONI_SIM_STATIC_ASSERT(sizeof(OniExtCellDisease) == 12, "OniExtCellDisease layout drift");
+
 /* One record of the `sim.message_refused` event stream: a message the DLL declined, and why.
  * The stream exists because a refusal that is only a log line is a refusal a mod cannot
  * react to. */
@@ -677,10 +748,18 @@ typedef struct OniExtRefusedMessage {
 ONI_SIM_STATIC_ASSERT(sizeof(OniExtRefusedMessage) == 16, "refusal record layout drift");
 
 /* Layer C. ONI_MSG_SET_CELL_PROPERTY_TRANSPORT: an F32 property whose values are amounts carried
- * by the cell's liquid, moved in proportion with liquid mass by every liquid kernel. */
+ * by the cell's liquid, moved in proportion with liquid mass by every liquid kernel. FOLLOWS_GAS
+ * is the gas twin and is NOT conserved: gas leaving the grid takes its share nowhere and nothing
+ * reports it. FOLLOWS_GAS_MASS_CONSERVED (smoke) moves as FOLLOWS_GAS does but is conserved
+ * inside the grid: where a cell's gas is gone its amount moves into the property's settle target
+ * (ONI_MSG_SET_GAS_PAYLOAD_SETTLE), or stays put with none; no decay. A consumer taking gas still
+ * leaves the amount behind (consume records are a later slice). A property follows liquid or gas,
+ * never both. */
 typedef enum OniCellPropertyTransport {
-  ONI_TRANSPORT_STATIC               = 0,
-  ONI_TRANSPORT_FOLLOWS_LIQUID_MASS  = 1
+  ONI_TRANSPORT_STATIC                     = 0,
+  ONI_TRANSPORT_FOLLOWS_LIQUID_MASS        = 1,
+  ONI_TRANSPORT_FOLLOWS_GAS_MASS           = 2,
+  ONI_TRANSPORT_FOLLOWS_GAS_MASS_CONSERVED = 3
 } OniCellPropertyTransport;
 
 typedef struct OniSetCellPropertyTransportMessage {
@@ -804,7 +883,9 @@ ONI_SIM_STATIC_ASSERT(sizeof(OniSetDissolvedTintMessage) == 76, "ONIS layout dri
 #define ONI_EFFERVESCENCE_CENSUS_SURFACE_UPTAKES   25
 #define ONI_EFFERVESCENCE_CENSUS_SURFACE_UPTAKE_KG 26
 #define ONI_EFFERVESCENCE_CENSUS_SURFACE_UPTAKE_HEAT_KJ 27
-#define ONI_EFFERVESCENCE_CENSUS_FIELDS            28
+#define ONI_EFFERVESCENCE_CENSUS_FIZZ_CONFINED     28
+#define ONI_EFFERVESCENCE_CENSUS_KG_CONFINED       29
+#define ONI_EFFERVESCENCE_CENSUS_FIELDS            30
 typedef struct OniSetEffervescenceMessage {
   int32_t enabled;
   float   margin;
@@ -897,6 +978,68 @@ ONI_SIM_STATIC_ASSERT(sizeof(OniSetLoadIsRestoreMessage) == 8, "ONIX layout drif
 #define ONI_PAYLOAD_MIXING_ALL_PROPERTIES (-1)
 #define ONI_PAYLOAD_MIXING_DEFAULT_SHARE  (0.125f)
 
+/* ONIS defaults; the message is declared above with the other ids, in id order. */
+#define ONI_DISSOLVED_TINT_DEFAULT_FULL_SCALE (10.0f)
+#define ONI_DISSOLVED_TINT_DEFAULT_MAX_BLEND  (0.45f)
+
+/* ONIT. Decay of a GAS-carried amount: per component a half-life in game seconds (<= 0 is off,
+ * the default), one floor per property below which a component reads exactly zero. `component`
+ * of -1 (ONI_PAYLOAD_DECAY_ALL_COMPONENTS) sets every component. Refused for a property that is
+ * not ONI_TRANSPORT_FOLLOWS_GAS_MASS, an out-of-range component or a non-finite value. Not
+ * saved. The ONI_ODOUR_DEFAULT_* values are what the sim gives ONI_PROP_ODOUR. */
+typedef struct OniSetPayloadDecayMessage {
+  int32_t propertyIdx;
+  int32_t component;
+  float   halfLifeSeconds;
+  float   floor;
+} OniSetPayloadDecayMessage;
+ONI_SIM_STATIC_ASSERT(sizeof(OniSetPayloadDecayMessage) == 16, "ONIT layout drift");
+#define ONI_PAYLOAD_DECAY_ALL_COMPONENTS    (-1)
+#define ONI_ODOUR_DEFAULT_HALF_LIFE_FUNK    (120.0f)
+#define ONI_ODOUR_DEFAULT_HALF_LIFE_STINK   (300.0f)
+#define ONI_ODOUR_DEFAULT_HALF_LIFE_ROT     (600.0f)
+#define ONI_ODOUR_DEFAULT_FLOOR             (0.001f)
+
+/* ONIY (smoke). Settling of a CONSERVED gas-carried amount: per component a half-life in game
+ * seconds (<= 0 is off) -- each substep the share 1 - 2^(-dt*m/halfLife) of a gas cell's amount
+ * moves into the same component of the target property on the same cell, with m =
+ * surfaceMultiplier beside a solid cell and 1 otherwise. A cell with no gas moves all of it.
+ * `component` of -1 (ONI_PAYLOAD_DECAY_ALL_COMPONENTS) sets every component; the target and the
+ * multiplier are per property. targetPropertyIdx -1 clears the target (settling off). Refused for
+ * a property that is not ONI_TRANSPORT_FOLLOWS_GAS_MASS_CONSERVED, an out-of-range component, a
+ * non-finite value, or a target that is unregistered, itself, not F32, of another arity, or
+ * carried by liquid or gas. surfaceMultiplier < 1 is clamped to 1. Not saved. The
+ * ONI_PARTICULATE_DEFAULT_* values are what the sim gives ONI_PROP_PARTICULATE (target:
+ * ONI_PROP_DEPOSIT). */
+typedef struct OniSetGasPayloadSettleMessage {
+  int32_t propertyIdx;
+  int32_t component;
+  float   halfLifeSeconds;
+  float   surfaceMultiplier;
+  int32_t targetPropertyIdx;
+} OniSetGasPayloadSettleMessage;
+ONI_SIM_STATIC_ASSERT(sizeof(OniSetGasPayloadSettleMessage) == 20, "ONIY layout drift");
+#define ONI_PARTICULATE_DEFAULT_HALF_LIFE_SOOT       (1800.0f)
+#define ONI_PARTICULATE_DEFAULT_HALF_LIFE_ASH        (600.0f)
+#define ONI_PARTICULATE_DEFAULT_HALF_LIFE_DUST       (300.0f)
+#define ONI_PARTICULATE_DEFAULT_SURFACE_MULTIPLIER   (4.0f)
+
+/* ONIZ. Adds `kilojoules` (negative cools) to a cell's one shared temperature,
+ * priced against everything it holds: the PhaseEntry's m*c when its element has a phase, plus
+ * every occupied gas-mixture slot's m*c. Klei's ModifyCellEnergy refuses a promoted room's cells
+ * (they read Vacuum, mass 0) and deletes the heat; this one lands it. Refused (all of it booked as
+ * cell_energy_refused) outside the game grid or at no more than CellEnergyMinMassKg in both layers;
+ * clamped to [CellEnergyMinTemperature, MaxTemperature], the cut booked as refused. The PhaseEntry's
+ * share is booked as cell_energy_msg, the mixture share nowhere (the mixture is outside the
+ * vanilla ledger). Runs DoStateTransition when the PhaseEntry holds a phase. Queued, drained
+ * after the frame's ModifyCells, so a same-frame
+ * gas add is in the capacity the heat meets. */
+typedef struct OniModifyMixtureCellEnergyMessage {
+  int32_t cellIdx;
+  float   kilojoules;
+} OniModifyMixtureCellEnergyMessage;
+ONI_SIM_STATIC_ASSERT(sizeof(OniModifyMixtureCellEnergyMessage) == 8, "ONIZ layout drift");
+
 typedef enum OniLiquidPayloadReleaseReason {
   ONI_PAYLOAD_RELEASED_CLEARED      = 0,
   ONI_PAYLOAD_RELEASED_PHASE_CHANGE = 1,
@@ -946,6 +1089,46 @@ typedef struct OniLiquidPayloadConsumed {
   float temperatureK;
 } OniLiquidPayloadConsumed;
 ONI_SIM_STATIC_ASSERT(sizeof(OniLiquidPayloadConsumed) == 24, "payload consumed layout drift");
+
+/* One record of `sim.extra_disease_consumed`: germs a consumer took beyond the dominant
+ * disease, or (kinds 2 and 3) germs of a cell's other diseases that left with a
+ * one-disease record the game was handed -- ore, or a falling liquid; `id` is then the record's
+ * game cell. `count` is always > 0 and `diseaseIdx` is never 0xFF. */
+#define ONI_EXTRA_DISEASE_HANDED_OFF_ORE            2
+#define ONI_EXTRA_DISEASE_HANDED_OFF_FALLING_LIQUID 3
+typedef struct OniExtraDiseaseConsumed {
+  int32_t kind; /* OniLiquidPayloadConsumerKind (0, 1) or ONI_EXTRA_DISEASE_HANDED_OFF_* */
+  int32_t id;
+  int32_t diseaseIdx;
+  int32_t count;
+} OniExtraDiseaseConsumed;
+ONI_SIM_STATIC_ASSERT(sizeof(OniExtraDiseaseConsumed) == 16,
+                      "extra disease consumed layout drift");
+
+/* One record of `sim.autoignition`. `oxidiserNeighbours` bit k is neighbour k,
+ * counter-clockwise from the right (ONI_AUTOIGNITION_DIR_*; game rows grow up). A record with
+ * ONI_AUTOIGNITION_MIXTURE has a promoted-room mixture species as its fuel; one with
+ * ONI_AUTOIGNITION_OXIDISER_IN_CELL found an oxidiser in the cell itself. */
+#define ONI_AUTOIGNITION_DIR_RIGHT      0x01
+#define ONI_AUTOIGNITION_DIR_UP_RIGHT   0x02
+#define ONI_AUTOIGNITION_DIR_UP         0x04
+#define ONI_AUTOIGNITION_DIR_UP_LEFT    0x08
+#define ONI_AUTOIGNITION_DIR_LEFT       0x10
+#define ONI_AUTOIGNITION_DIR_DOWN_LEFT  0x20
+#define ONI_AUTOIGNITION_DIR_DOWN       0x40
+#define ONI_AUTOIGNITION_DIR_DOWN_RIGHT 0x80
+#define ONI_AUTOIGNITION_MIXTURE        0x01
+#define ONI_AUTOIGNITION_OXIDISER_IN_CELL 0x02
+typedef struct OniAutoIgnitionCandidate {
+  int32_t cell;                /* game cell */
+  uint16_t fuelElement;        /* element table index */
+  uint8_t oxidiserNeighbours;  /* ONI_AUTOIGNITION_DIR_* */
+  uint8_t flags;               /* ONI_AUTOIGNITION_MIXTURE | _OXIDISER_IN_CELL */
+  float temperatureK;
+  float fuelKg;
+} OniAutoIgnitionCandidate;
+ONI_SIM_STATIC_ASSERT(sizeof(OniAutoIgnitionCandidate) == 16,
+                      "autoignition candidate layout drift");
 
 #pragma pack(pop)
 
@@ -1525,6 +1708,19 @@ ONI_SIM_API int32_t SIM_ExtCellPropertyDescribe(int32_t propertyIdx,
  * on success, 0 on any refusal, and leaves *outBits alone when it refuses. */
 ONI_SIM_API int32_t SIM_ExtReadCellProperty(int32_t cellIdx, int32_t propertyIdx,
                                             int32_t component, uint32_t* outBits);
+
+/* Multi-disease (SET_MULTI_DISEASE_POLICY). How many diseases a cell can hold right now:
+ * the slot count with the policy on, 1 with it off or on a stock DLL. Size the buffer below
+ * from this rather than compiling a constant in -- it is not an ABI value. */
+ONI_SIM_API int32_t SIM_ExtMultiDiseaseSlots(void);
+
+/* Every disease one cell holds, DOMINANT FIRST. Returns how many the cell has, which MAY
+ * EXCEED `max`: the return value sizes the buffer, it does not report the copy. `out` may be
+ * NULL to count without copying. 0 for a clean cell, an out-of-range cell, or no sim. Works
+ * with the policy off, returning 0 or 1, so a caller needs no second code path.
+ * Takes the sim's worker barrier: this reads live grid state mid-frame otherwise. */
+ONI_SIM_API int32_t SIM_ExtReadCellDiseases(int32_t gameCell, OniExtCellDisease* out,
+                                            int32_t max);
 /* The properties registered as ONI_PERSIST_REHYDRATED that nobody has rehydrated since the
  * last load. A non-empty list is a mod that registered a property and then failed to refill
  * it -- a claim the registry checks rather than trusts. Returns the TOTAL, which may exceed
@@ -1662,6 +1858,8 @@ ONI_SIM_API void SIM_ComputePhaseChangeStep(float massKg, float temperatureK, fl
  * which is which before it asks.
  */
 ONI_SIM_API float    SIM_GasPressure(int32_t cellIdx);
+/* The mixture cell's shared temperature, K (0.52); -1 for no sim, a bad cell or no mixture. */
+ONI_SIM_API float    SIM_GasTemperature(int32_t cellIdx);
 ONI_SIM_API uint16_t SIM_GasDominantElement(int32_t cellIdx, float* outMass);
 /* Up to `maxSlots` species and their masses. Returns the number written. */
 ONI_SIM_API int32_t  SIM_GasComposition(int32_t cellIdx, uint16_t* outSpecies, float* outMass,
@@ -1699,6 +1897,14 @@ ONI_SIM_API int32_t  SIM_RoomId(int32_t cellIdx);
  * cached: ask once per room per tick and group with SIM_RoomId rather than calling it per
  * cell. A room is summed at the moment you ask, so two calls inside one frame agree. */
 ONI_SIM_API int32_t  SIM_RoomAggregate(int32_t cellIdx, OniRoomAggregate* out);
+/* Promotes the room `cellIdx` is in AND moves its vanilla gas into the mixture, synchronously,
+ * under one worker barrier: the native half the blocked-gas-add policy runs, for a
+ * caller that must promote BEFORE it adds gas -- a queued add of a different gas into a vanilla
+ * gas cell displaces the resident whole rather than mixing (Klei's AddGas), so promote first.
+ * Returns 1 promoted now (`outMovedKg`, if non-null, gets the vanilla kilograms absorbed), 0
+ * already promoted (nothing touched), -1 no room (no world, invalid cell, solid cell).
+ * Vanilla's published grid lags one frame behind it, like every promotion. */
+ONI_SIM_API int32_t  SIM_PromoteRoomWithGas(int32_t cellIdx, float* outMovedKg);
 /* Casts `count` rays, one per query, under ONE worker barrier, and writes one result per query
  * -- including for an invalid one, see OniRaycastQuery. Returns the number of VALID queries
  * answered, or -1 (writing nothing) for a null pointer, a negative count or no world. Cost is
@@ -1795,6 +2001,55 @@ ONI_SIM_API int32_t  SIM_DebugExtCellStateAll(uint8_t* out, int32_t capacity);
  * initialised -- passes, then columns, fizzing cells and kilograms released by what capped each
  * column (gas, a gap weighed by its gas neighbours, genuine vacuum, confined). */
 ONI_SIM_API int32_t  SIM_DebugEffervescenceCensus(double* out, int32_t capacity);
+/* hydrostatics' census (phases H1 + H2): ONI_HYDRO_CENSUS_FIELDS doubles. See kHydroCensus* in
+ * sim_abi_ext.h for what each one counts. Returns the field count always and copies
+ * min(capacity, fields); 0 with no sim. */
+#define ONI_HYDRO_CENSUS_FIELDS 17
+ONI_SIM_API int32_t  SIM_DebugHydrostaticCensus(double* out, int32_t capacity);
+/* Mixture condensation's census, ONI_MIXTURE_PHASE_CENSUS_FIELDS doubles
+ * in kMixturePhaseCensus* order (sim_abi_ext.h): kg condensed, its gas and liquid m c T, latent
+ * kJ released, kg refused by a delivery gate, drops. Cumulative since the sim was initialised.
+ * Returns the field count always and copies min(capacity, fields); 0 with no sim. */
+#define ONI_MIXTURE_PHASE_CENSUS_FIELDS 6
+ONI_SIM_API int32_t  SIM_DebugMixturePhaseCensus(double* out, int32_t capacity);
+
+/* hydrostatics' readers (phase H3). Both read the field the last hydrostatic pass left and
+ * report nothing while the tunable HydrostaticsEnabled is 0, so a stale field from before a
+ * switch-off is never read as live.
+ *
+ * SIM_ExtCopyHydroPressure: one float per GAME cell, gauge pressure in Pa at the cell's floor
+ * (g times the liquid mass resting on it, its own included; no gas term), 0 for every cell that
+ * is not liquid or that no pass has covered. Copied, not pointed at, because the worker rewrites
+ * it every substep. Returns the game cell count ALWAYS and copies only when `capacity` is at
+ * least that, so a null `out` sizes the buffer; zeros are copied while the mode is off; -1 with
+ * no sim.
+ *
+ * SIM_ExtHydroProbe: the same pressure for one game cell, plus its segment's free-surface height,
+ * whether it is confined, and the total local pressure the effervescence rule reads there
+ * (OniHydroProbe). Returns 1 and fills `out` for a cell in a segment
+ * of the last pass; 0 and zeroes `out` for any other cell, an invalid cell, or the mode off; -1
+ * for a null `out` or no sim. */
+typedef struct OniHydroProbe {
+  float pressurePa;     /* gauge, at the cell's floor */
+  float surfaceLevel;   /* game rows: the segment top's row plus its fill, min(m / rho, 1) */
+  int32_t confined;     /* 1 when the full top sits under a solid or liquid-impermeable cell */
+  int32_t segmentCells; /* cells in the segment, its top included */
+  float localPa;        /* the TOTAL pressure at the cell's CENTRE by the effervescence rule: the
+                         * gas pressure capping the column (pooled) plus g times the solution
+                         * above the centre, dissolved gas included. The number the fizz test
+                         * uses, from the same helper. A confined column (capKind 3) reads
+                         * HydroReferencePa + its segment's solved top pressure as its surface
+                         * term with the implicit solver on (0.49, phase H2), and 0 without */
+  int32_t capKind;      /* what capped the column: 0 gas, 1 a gap read off its gas neighbours,
+                         * 2 vacuum, 3 confined (solid) -- ONI_FIZZ_CAP_* */
+} OniHydroProbe;
+#define ONI_FIZZ_CAP_GAS 0
+#define ONI_FIZZ_CAP_BORROWED 1
+#define ONI_FIZZ_CAP_VACUUM 2
+#define ONI_FIZZ_CAP_CONFINED 3
+ONI_SIM_STATIC_ASSERT(sizeof(OniHydroProbe) == 24, "hydro probe drift");
+ONI_SIM_API int32_t  SIM_ExtCopyHydroPressure(float* out, int32_t capacity);
+ONI_SIM_API int32_t  SIM_ExtHydroProbe(int32_t cell, OniHydroProbe* out);
 
 /* THE FLOW ACCUMULATOR: the cells the sim moved mass through during the frame that just
  * finished -- game cell index, signed kilograms in x and y, and the element the flow texture's

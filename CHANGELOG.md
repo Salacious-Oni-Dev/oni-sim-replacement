@@ -3,6 +3,45 @@
 Notable changes to this repository, newest first. All SDK repositories share one version
 number per release; see [Compatibility](https://github.com/Salacious-Oni-Dev/oni-sdk-docs/blob/main/guides/compatibility.md).
 
+## 0.1.0-alpha.2 (2026-10-12)
+
+Oxygen Not Included: now with actual reasons for the oxygen to be not included.
+
+Library version 0.2. Supported game build: 744825. Includes the 0.1.0-alpha.1.1 dig fix. No
+Alpha 1 message, export or save layout is removed or changed; this release adds.
+
+- One change to the game's own behaviour: a liquid cell handed to the game as a falling drop
+  now keeps what a neighbour poured into it earlier in the same sweep. The game's library
+  deleted that liquid. The `FlowKeepInflow` tunable set to 0 restores the game's arithmetic.
+- Liquid depth pressure (hydrostatics): liquid is incompressible, a column presses on what is
+  under it, connected bodies level out, and a siphon flows and breaks at the height water can
+  actually be lifted. Off unless a mod switches it on (`HydrostaticsEnabled`); ten more tunables
+  shape it. `SIM_ExtCopyHydroPressure` and `SIM_ExtHydroProbe` read it.
+- Several diseases per cell (`kSetMultiDiseasePolicy`): up to eight diseases share a cell
+  instead of the strongest destroying the rest. The published disease fields still report the
+  dominant one, so nothing that reads them changes. `SIM_ExtReadCellDiseases` reads every slot.
+- Odour (`sim.odour`) and airborne particulate (`sim.particulate`, settling into
+  `sim.deposit`): amounts that ride the gas. Odour fades at a rate its owner sets
+  (`kSetPayloadDecay`); particulate is conserved and settles onto surfaces
+  (`kSetGasPayloadSettle`).
+- Gas mixtures: steam and other vapours condense once their partial pressure passes
+  saturation and fall as liquid; a promoted room conducts heat with its walls and its pond; a
+  slow stir evens out a hot spot that pressure alone would leave standing; and
+  `kModifyMixtureCellEnergy` puts heat into, or takes it out of, a cell the mixture holds.
+  Heat a cell cannot take is passed to its gas neighbours or held for its next payment, never
+  deleted. `kPromoteRoomAbsorb` promotes a room and takes its air in with it.
+  `SIM_GasTemperature` reads a mixture cell's temperature.
+- Combustion support: the simulation scans for cells where a fuel gas meets enough oxidiser
+  above its ignition temperature and reports them on the `sim.autoignition` event stream. Which
+  elements are fuels and oxidisers is up to a mod.
+- `GasThermalModel`: an optional gas-flow law driven by ideal-gas pressure instead of mass. Off
+  by default.
+- Save format versions 20 (the extra disease slots) and 21 (held heat), written only by a world
+  that needs them; see [SAVE-FORMAT](docs/SAVE-FORMAT.md). The
+  [extension points](docs/EXTENSION-POINTS.md) table lists the five new messages.
+- New offline suites in `driver/`: `hydrotest`, `ignitiontest`, `stepflowtest`, `thermalgas`
+  and `drainflake`.
+
 ## 0.1.0-alpha.1.1 (2026-10-04)
 
 A fix release for this repository only; the other SDK repositories stay at 0.1.0-alpha.1.

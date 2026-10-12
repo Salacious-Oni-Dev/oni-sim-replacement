@@ -227,13 +227,20 @@ inline void GetReachableCells(World* w, const ElementTable& t, int32_t x, int32_
 // promoted-cell equivalent of that same "wrong element, do nothing" outcome.
 inline void RemoveMassFromCell(World* w, const ElementTable& t, const DiseaseTable& diseases,
                                float* remaining, uint16_t element, ConsumedMassInfo* info,
-                               size_t cell, const gas::RoomGraph* rooms = nullptr) {
+                               size_t cell, gas::RoomGraph* rooms = nullptr) {
   if (rooms != nullptr && cell < rooms->room_of.size() &&
       gas::IsRoomOwned(*rooms, rooms->room_of[cell]) && t.Phase(element) == kStateGas) {
     const float removed = gas::RemoveSpecies(*w, cell, element, *remaining);
     if (!(removed > 0.0f)) return;
     *remaining -= removed;
-    // Disease is deliberately NOT folded in here: germs stay entirely vanilla's concern regardless of promotion, and there is
+    // A draw wakes the cell, as an injection does (ApplyInjectGasSpecies). RemoveSpecies only
+    // marks it dirty, and a room whose every cell sleeps is skipped whole by MixRoomPooled, so
+    // a consumer draining a settled room emptied the cells it reached and nothing ever flowed
+    // back into them: an airlock test, through the ConvertToVanillaMass twin of
+    // this path, held one chamber cell at 79.205 kPa beside three empty ones for 60 s.
+    gas::WakeMixtureCell(*w, rooms, cell);
+    // Disease is deliberately NOT folded in here -- an earlier finding already settled
+    // this: germs stay entirely vanilla's concern regardless of promotion, and there is
     // nothing to take germs *from* on this path in the first place, since the mixture layer
     // never carried a disease payload of its own to begin with (nothing ever gave it one --
     // `ApplyMassEmission`'s promoted branch does not fold disease into the mixture either,
@@ -283,6 +290,12 @@ inline void RemoveMassFromCell(World* w, const ElementTable& t, const DiseaseTab
   const int32_t germs_taken =
       static_cast<int32_t>(static_cast<float>(germs_before) * (take / mass_before));
   w->MutableDisease(cell).count = germs_before - germs_taken;
+  // ext::kSetMultiDiseasePolicy: the same share of every OTHER disease in the
+  // cell, taken before the clear below can destroy it. It goes into the frame's capture
+  // rather than into `info`, because `info` is `ConsumedMassInfo` and has one `diseaseIdx` --
+  // see `ext::ExtraDiseaseConsumed`. Ordering matters: `ClearCellDisease` clears every slot,
+  // so taking the extras after it would report nothing and destroy everything.
+  ConsumeExtraDiseaseSlots(w, cell, take / mass_before);
   if (w->Disease()[cell].count < 1) ClearCellDisease(w, cell);
 
   const float t_cell = c.temperature;
@@ -318,7 +331,7 @@ inline void RemoveMassFromCell(World* w, const ElementTable& t, const DiseaseTab
 inline void FloodRemoved(World* w, const ElementTable& t, const DiseaseTable& diseases,
                          float* remaining, uint16_t element, ConsumedMassInfo* info,
                          int32_t x, int32_t y, int32_t max_depth, FloodScratch* s,
-                         const gas::RoomGraph* rooms = nullptr) {
+                         gas::RoomGraph* rooms = nullptr) {
   const bool solid = t.Phase(element) == kStateSolid;
   Flood(w, t, x, y, max_depth, /*skip_solid=*/!solid, /*skip_liquid=*/solid,
         /*skip_gas=*/solid, &s->visited, &s->queue, [&](int32_t c) {
@@ -335,7 +348,7 @@ inline void FloodRemoved(World* w, const ElementTable& t, const DiseaseTable& di
 inline void RectangularRemoved(World* w, const ElementTable& t, const DiseaseTable& diseases,
                                float* remaining, uint16_t element, ConsumedMassInfo* info,
                                int32_t x, int32_t y, int32_t width, int32_t height,
-                               const gas::RoomGraph* rooms = nullptr) {
+                               gas::RoomGraph* rooms = nullptr) {
   const int32_t pw = w->PaddedWidth();
   const int32_t ph = w->PaddedHeight();
   for (int32_t row = y; row < y + height; ++row) {
@@ -513,7 +526,7 @@ inline bool AnyInputCellHasState(const World& w, const ElementTable& t,
 // reports nothing.
 inline void StepElementConsumers(World* w, const ElementTable& t, const DiseaseTable& diseases,
                                  ElementFlowState* state, float dt, size_t ri,
-                                 const gas::RoomGraph* rooms = nullptr) {
+                                 gas::RoomGraph* rooms = nullptr) {
   std::vector<ElementConsumerData>& all = state->consumers.Data();
   const std::vector<int32_t>& handles = state->consumers.Handles();
   const World::PaddedRect& r = w->PaddedRegion(ri);
@@ -548,11 +561,13 @@ inline void StepElementConsumers(World* w, const ElementTable& t, const DiseaseT
     info.temperature = 0.0f;
     info.diseaseCount = 0;
     w->PayloadBeginConsume();
+    w->ExtraDiseaseBeginConsume();
     FloodRemoved(w, t, diseases, &amount, element, &info, x, y, d.max_depth,
                  &state->scratch, rooms);
     w->PayloadEndConsume(ext::kPayloadConsumerElementConsumer, handles[i], info.temperature,
                          static_cast<size_t>(y) * static_cast<size_t>(w->PaddedWidth()) +
                              static_cast<size_t>(x));
+    w->ExtraDiseaseEndConsume(ext::kPayloadConsumerElementConsumer, handles[i]);
     if (info.mass > 0.0f) {
       w->NoteComponentConsumed(info.mass);
       state->consumed.push_back(info);

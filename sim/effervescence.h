@@ -14,7 +14,7 @@
 // out, every dissolved gas in proportion. Not bubble growth, not nucleation-site density, not
 // agitation. The bubbles themselves are the managed side's (Layer A), and they carry on the
 // physics from there: they rise, and on the way they strip more gas from any supersaturated
-// water they cross (C4), which is why a fizzing column accelerates.
+// water they cross, which is why a fizzing column accelerates.
 //
 // WHAT IT CANNOT DISTURB. Nothing vanilla. It reads `PhaseEntry` and writes only the
 // `sim.dissolved_mass` lanes and the released-record list, and it returns on its first line
@@ -35,6 +35,7 @@
 
 #include "census.h"
 #include "gas_mixture.h"
+#include "hydro_state.h"
 #include "physics.h"
 #include "tunables.h"
 #include "world.h"
@@ -142,8 +143,10 @@ inline bool FizzAddCell(const World& w, const World::Effervescence& cfg,
       const float rho = FizzLiquidDensity(cfg, table, l.element, tun);
       float lanes_kg = 0.0f;
       float lanes_m3 = 0.0f;
-      FizzDissolved(cfg, dissolved + below * static_cast<size_t>(ext::kDissolvedGasLanes),
-                    &lanes_kg, &lanes_m3);
+      if (dissolved != nullptr) {  // null from a reader on a world with no dissolved property
+        FizzDissolved(cfg, dissolved + below * static_cast<size_t>(ext::kDissolvedGasLanes),
+                      &lanes_kg, &lanes_m3);
+      }
       const float solution_m3 = (rho > 0.0f ? l.mass / rho : 0.0f) + lanes_m3;
       volume += tun.cell_volume_m3 - solution_m3;
     }
@@ -205,6 +208,10 @@ inline float FizzSurfacePressure(const World& w, const World::Effervescence& cfg
 // POOLED". `read_from` is the cap cell for a gas cap, the neighbour whose reading won for a
 // borrowed one.
 enum FizzCap { kFizzCapGas, kFizzCapBorrowed, kFizzCapVacuum, kFizzCapConfined };
+// Published as ONI_FIZZ_CAP_* (OniHydroProbe::capKind, abi/sim_ext_api.h).
+static_assert(kFizzCapGas == ONI_FIZZ_CAP_GAS && kFizzCapBorrowed == ONI_FIZZ_CAP_BORROWED &&
+                  kFizzCapVacuum == ONI_FIZZ_CAP_VACUUM && kFizzCapConfined == ONI_FIZZ_CAP_CONFINED,
+              "FizzCap drifted from ONI_FIZZ_CAP_*");
 
 inline FizzCap FizzClassifyCap(const World& w, const World::Effervescence& cfg,
                                const ElementTable& table, int32_t x, int32_t cap_y,
@@ -245,6 +252,67 @@ inline FizzCap FizzClassifyCap(const World& w, const World::Effervescence& cfg,
     return kFizzCapBorrowed;
   }
   return kFizzCapVacuum;
+}
+
+// THE LOCAL PRESSURE RULE, IN ONE PLACE (hydrostatics H3). The
+// pressure at a liquid cell's CENTRE: the gas pressure capping its column, plus g times every
+// kilogram of solution above the centre -- the column above the cell and half the cell's own.
+// `StepEffervescence`'s walk and `SIM_ExtHydroProbe` both read it from here, so the number the
+// fizz test uses and the number a mod is shown cannot drift apart. The walk carries
+// `column_kg` down the column as it goes; `FizzLocalAt` below rebuilds it for one cell.
+inline float FizzLocalPressure(float surface_pa, float column_kg, float solution_kg,
+                               const Tunables& tun = g_tunables) {
+  return surface_pa + (column_kg + 0.5f * solution_kg) * tun.standard_gravity;
+}
+
+// A liquid cell under `FizzLocalPressure`, as one reader sees it.
+struct FizzLocal {
+  float pressure_pa = 0.0f;  // at the cell's centre
+  float surface_pa = 0.0f;   // the cap's reading
+  FizzCap cap = kFizzCapVacuum;
+};
+
+// `FizzLocalPressure` for one padded cell, the walk's arithmetic rebuilt: up to the top of the
+// cell's liquid run, then the run summed TOP DOWN, as the walk sums it, so the result matches
+// the walk's to the bit. False for a cell that is not liquid. `dissolved` may be null (a world
+// with no dissolved property), which counts every lane as empty. O(run length): a reader of one
+// cell, not a sweep.
+inline bool FizzLocalAt(const World& w, const World::Effervescence& cfg,
+                        const ElementTable& table, size_t c, const float* dissolved,
+                        FizzLocal* out, const Tunables& tun = g_tunables) {
+  const size_t pw = static_cast<size_t>(w.PaddedWidth());
+  const size_t n = w.PaddedCount();
+  auto liquid = [&](size_t k) {
+    const PhaseEntry& e = w.Phase(k);
+    return table.Phase(e.element) == kStateLiquid && e.mass > 0.0f;
+  };
+  auto solution = [&](size_t k) {
+    float lanes_kg = 0.0f;
+    float lanes_m3 = 0.0f;
+    if (dissolved != nullptr) {
+      FizzDissolved(cfg, dissolved + k * static_cast<size_t>(ext::kDissolvedGasLanes),
+                    &lanes_kg, &lanes_m3);
+    }
+    return w.Phase(k).mass + lanes_kg;
+  };
+  if (c >= n || !liquid(c)) return false;
+  size_t top = c;
+  while (top + pw < n && liquid(top + pw)) top += pw;
+  const int32_t x = static_cast<int32_t>(c % pw);
+  const int32_t cap_y = static_cast<int32_t>(top / pw) + 1;
+  size_t read_from = static_cast<size_t>(-1);
+  FizzPool pool;
+  FizzLocal r;
+  r.cap = FizzClassifyCap(w, cfg, table, x, cap_y, dissolved, &r.surface_pa, &read_from, &pool,
+                          tun);
+  // Under a solid, with hydrostatics' solve on: the confined top pressure (H2). The
+  // cap still reads confined, so a reader knows which rule gave the number.
+  if (r.cap == kFizzCapConfined) HydroConfinedSurfacePa(top, &r.surface_pa, tun);
+  float column_kg = 0.0f;
+  for (size_t k = top; k != c; k -= pw) column_kg += solution(k);
+  r.pressure_pa = FizzLocalPressure(r.surface_pa, column_kg, solution(c), tun);
+  *out = r;
+  return true;
 }
 
 // One cell, at pressure `pressure_pa`. Releases if it is past the threshold; returns the kg
@@ -534,6 +602,12 @@ inline void StepEffervescence(World* w, const ElementTable& table, float dt) {
         cap_kind = FizzClassifyCap(*w, cfg, table, x, y + 1, dissolved, &surface_pa, &read_from,
                                    &pool, tun);
         confined = cap_kind == kFizzCapConfined;
+        // HYDROSTATICS PHASE H2. With the mode and its implicit solve
+        // on, a column under a solid whose cells the last hydrostatic pass covered has a real
+        // pressure: the reference plus the top pressure the solve found for its segment, plus its
+        // own head below. So a sealed bottle under pressure stays flat for that reason, and water
+        // just under a siphon's crest, near the floor, fizzes. Elsewhere the rule above stands.
+        if (confined && HydroConfinedSurfacePa(c, &surface_pa, tun)) confined = false;
         cfg.census[ext::kEffervescenceCensusColumnsGas + static_cast<int>(cap_kind)] += 1.0;
         // The free surface, if gas rests on it, trades with that gas first -- before this cell's
         // fizz test, which then sees what is left.
@@ -562,17 +636,22 @@ inline void StepEffervescence(World* w, const ElementTable& table, float dt) {
       // At the cell's centre: the column above it plus half of itself, as
       // `Bubbles.PressureAtPa` weighs a position half-way up a cell.
       if (lanes_kg > 0.0f && !confined) {
-        const float pressure = surface_pa + (column_kg + 0.5f * solution_kg) * tun.standard_gravity;
+        const float pressure = FizzLocalPressure(surface_pa, column_kg, solution_kg, tun);
         float tension = 0.0f;
         float volume = 0.0f;
         const float released =
             FizzCell(w, cfg, table, c, pressure, kept, &tension, &volume, tun);
         if (released > 0.0f) {
           ONI_CHANGED(kEffervescence);
-          const int k = static_cast<int>(cap_kind);  // never confined here
           double* n = cfg.census;
-          n[ext::kEffervescenceCensusFizzGas + k] += 1.0;
-          n[ext::kEffervescenceCensusKgGas + k] += released;
+          if (cap_kind == kFizzCapConfined) {  // only through the hydrostatic rule above
+            n[ext::kEffervescenceCensusFizzConfined] += 1.0;
+            n[ext::kEffervescenceCensusKgConfined] += released;
+          } else {
+            const int k = static_cast<int>(cap_kind);
+            n[ext::kEffervescenceCensusFizzGas + k] += 1.0;
+            n[ext::kEffervescenceCensusKgGas + k] += released;
+          }
           if (tension > n[ext::kEffervescenceCensusWorstS]) {
             const bool has_cap = read_from != static_cast<size_t>(-1);
             const PhaseEntry& cap = w->Phase(has_cap ? read_from : c);

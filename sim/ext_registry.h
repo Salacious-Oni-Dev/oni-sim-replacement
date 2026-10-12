@@ -35,6 +35,8 @@
 // traffic and never touches the physics inner loop.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -163,6 +165,27 @@ class CellPropertyRegistry {
     // Survives an `Allocate` for the reason `follows_liquid_mass` and `published` do: it
     // describes what the data IS, not one allocation of it.
     float mix_share = 0.0f;
+    // Odour (`ext::kTransportFollowsGasMass`): the gas twin of
+    // `follows_liquid_mass`, and never set together with it. NOT CONSERVED -- see the enum value.
+    // Survives an `Allocate` for the same reason the flag above does.
+    bool follows_gas_mass = false;
+    // Per COMPONENT, game seconds; <= 0 is "does not decay", the default. Sized to the arity at
+    // registration so a kernel indexes it without a bounds question. `ext::kSetPayloadDecay`.
+    // Accepted only while `follows_gas_mass` is set, and reset when it is cleared.
+    std::vector<float> decay_half_life;
+    // Per PROPERTY: a component that decays below this reads exactly zero.
+    float decay_floor = 0.0f;
+    // Smoke (`ext::kTransportFollowsGasMassConserved`). Only ever true together
+    // with `follows_gas_mass`: the same movers, but conserved inside the grid -- a gasless cell's
+    // amount moves into `settle_target` rather than being scrubbed. Decay is refused while set.
+    bool conserved_gas = false;
+    // `ext::kSetGasPayloadSettle`, conserved gas properties only. The STATIC F32 property of the
+    // same arity that settling and a gasless cell feed, or -1 for none. Per component half-lives
+    // (<= 0 off) and one per-property multiplier beside a solid cell, >= 1. All reset with the
+    // gas carry, for the reason the decay rates are.
+    int32_t settle_target = -1;
+    std::vector<float> settle_half_life;
+    float settle_surface_multiplier = 1.0f;
   };
 
   // Returns the property index (>= 0), or a NEGATED `ExtRegisterResult` on refusal. `error`
@@ -229,6 +252,8 @@ class CellPropertyRegistry {
     p.arity = arity;
     p.default_bits = default_bits;
     p.first_party = first_party;
+    p.decay_half_life.assign(static_cast<size_t>(arity), 0.0f);
+    p.settle_half_life.assign(static_cast<size_t>(arity), 0.0f);
     props_.push_back(p);
     storage_.emplace_back();
     return static_cast<int32_t>(props_.size()) - 1;
@@ -283,7 +308,101 @@ class CellPropertyRegistry {
     Property& p = props_[static_cast<size_t>(idx)];
     if (p.type != kExtF32) return false;
     p.follows_liquid_mass = follows;
+    if (follows) ClearGasCarry(&p);
     return true;
+  }
+
+  // Odour. The gas twin, refused on the same grounds. Setting either carrier clears
+  // the other: an amount split in proportion with two different masses is split twice.
+  //
+  // `conserved` (smoke) selects `ext::kTransportFollowsGasMassConserved`. Switching between
+  // the two gas carriers resets the rates of both kinds: a decay rate must not survive onto a
+  // conserved amount, nor a settle target onto one that is scrubbed.
+  bool SetFollowsGasMass(int32_t idx, bool follows, bool conserved = false) {
+    if (!Valid(idx)) return false;
+    Property& p = props_[static_cast<size_t>(idx)];
+    if (p.type != kExtF32) return false;
+    if (follows) {
+      if (p.follows_gas_mass && p.conserved_gas != conserved) ClearGasCarry(&p);
+      p.follows_liquid_mass = false;
+      p.follows_gas_mass = true;
+      p.conserved_gas = conserved;
+    } else {
+      ClearGasCarry(&p);
+    }
+    return true;
+  }
+
+  // `ext::kSetPayloadDecay`. `component` of `kPayloadDecayAllComponents` sets every one. The
+  // floor is per property whatever `component` names. Refused -- see the message -- for a
+  // property that does not follow gas, a component outside the arity and a non-finite value.
+  bool SetDecay(int32_t idx, int32_t component, float half_life_s, float floor) {
+    if (!Valid(idx)) return false;
+    Property& p = props_[static_cast<size_t>(idx)];
+    if (p.type != kExtF32 || !p.follows_gas_mass || p.conserved_gas) return false;
+    if (!std::isfinite(half_life_s) || !std::isfinite(floor)) return false;
+    if (component != kPayloadDecayAllComponents && (component < 0 || component >= p.arity)) {
+      return false;
+    }
+    const float h = half_life_s > 0.0f ? half_life_s : 0.0f;
+    for (int32_t c = 0; c < p.arity; ++c) {
+      if (component == kPayloadDecayAllComponents || component == c) {
+        p.decay_half_life[static_cast<size_t>(c)] = h;
+      }
+    }
+    p.decay_floor = floor > 0.0f ? floor : 0.0f;
+    return true;
+  }
+
+  // `ext::kSetGasPayloadSettle`. Refused -- see the message -- for a property that is not a
+  // conserved gas carrier, a component outside the arity, a non-finite value, and a target that is
+  // not a registered, static F32 of the same arity other than the property itself. The target and
+  // the multiplier are written only once every check has passed, so a refused message changes
+  // nothing.
+  bool SetSettle(int32_t idx, int32_t component, float half_life_s, float surface_multiplier,
+                 int32_t target) {
+    if (!Valid(idx)) return false;
+    Property& p = props_[static_cast<size_t>(idx)];
+    if (p.type != kExtF32 || !p.follows_gas_mass || !p.conserved_gas) return false;
+    if (!std::isfinite(half_life_s) || !std::isfinite(surface_multiplier)) return false;
+    if (component != kPayloadDecayAllComponents && (component < 0 || component >= p.arity)) {
+      return false;
+    }
+    if (target != -1) {
+      if (!Valid(target) || target == idx) return false;
+      const Property& t = props_[static_cast<size_t>(target)];
+      if (t.type != kExtF32 || t.arity != p.arity || t.follows_liquid_mass ||
+          t.follows_gas_mass) {
+        return false;
+      }
+    }
+    const float h = half_life_s > 0.0f ? half_life_s : 0.0f;
+    for (int32_t c = 0; c < p.arity; ++c) {
+      if (component == kPayloadDecayAllComponents || component == c) {
+        p.settle_half_life[static_cast<size_t>(c)] = h;
+      }
+    }
+    p.settle_surface_multiplier = surface_multiplier > 1.0f ? surface_multiplier : 1.0f;
+    p.settle_target = target;
+    return true;
+  }
+
+  // The exact half of `maybe_nonzero`, and the only thing that ever clears it besides
+  // `Allocate`. A decaying property is DRIVEN to zero by the sim, so unlike a liquid payload its
+  // latch going stale is the normal case rather than a few wasted flops: an aired-out colony
+  // would otherwise pay the gas mixing pass for the rest of the session. One linear scan of the
+  // property's floats, run by the frame only while the latch is up.
+  void RecountNonzero(int32_t idx) {
+    if (!Valid(idx)) return;
+    Property& p = props_[static_cast<size_t>(idx)];
+    if (!p.maybe_nonzero || p.type != kExtF32) return;
+    const std::vector<uint8_t>& bytes = storage_[static_cast<size_t>(idx)];
+    const float* f = reinterpret_cast<const float*>(bytes.data());
+    const size_t n = bytes.size() / sizeof(float);
+    for (size_t i = 0; i < n; ++i) {
+      if (f[i] != 0.0f) return;
+    }
+    p.maybe_nonzero = false;
   }
 
   // Layer C mixing. Clamped rather than refused -- see `ext::SetPayloadMixingMessage::share`.
@@ -573,6 +692,15 @@ class CellPropertyRegistry {
   }
 
  private:
+  static void ClearGasCarry(Property* p) {
+    p->follows_gas_mass = false;
+    p->conserved_gas = false;
+    std::fill(p->decay_half_life.begin(), p->decay_half_life.end(), 0.0f);
+    p->decay_floor = 0.0f;
+    std::fill(p->settle_half_life.begin(), p->settle_half_life.end(), 0.0f);
+    p->settle_surface_multiplier = 1.0f;
+    p->settle_target = -1;
+  }
   std::vector<Property> props_;
   // Parallel to `props_`: one type-erased byte vector each. Split rather than a member of
   // `Property` so a descriptor walk (`Find`, `OutstandingRehydration`) does not drag the

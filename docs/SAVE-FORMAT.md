@@ -83,6 +83,8 @@ Things worth knowing:
 | 16, 17 | pre-release builds of this library | 15 plus fixed gas-mixture and room-promotion sections; read, no longer written |
 | 18 | pre-release builds of this library | 15 plus the self-describing extension section (below); read, no longer written |
 | 19 | this library, for a world with extension data | 18 plus the element palette (below) |
+| 20 | this library, when a cell holds more than one disease | 19 plus the extra disease slots (below) |
+| 21 | this library, when a cell holds a heat carry | 20 plus the heat carries (below) |
 
 Version 12 and older are refused.
 
@@ -139,6 +141,49 @@ registered property of type `kExtElementIdx` goes through the same palette, and 
 loading table lacks becomes `kExtNoElement` (0xFFFF).
 
 A version 18 blob has no palette, and its indices are trusted as they are.
+
+### The extra disease slots (version 20)
+
+With `kSetMultiDiseasePolicy` on, a cell holds up to seven diseases past its first. Slot 0 is
+saved in the ordinary disease array as before; the others follow the palette:
+
+```
+int32     count            at least 1 at version 20
+per entry, 18 bytes:
+  int32   cell             padded index into this blob's grid
+  uint8   slot             1..7
+  uint8   infest           the slot's infestation age
+  int32   diseaseHash      by hash, as slot 0 is, so a reordered disease table does not matter
+  int32   count            > 0
+  float   growth           the growth remainder
+```
+
+Entries are in strictly increasing (cell, slot) order. It is a list rather than an extension
+record because almost no cell overflows, and a dense record would cost megabytes a save for
+nothing. A world with no occupied extra slot, including every unmodded world, never writes it.
+
+The policy is a session setting and is not saved, so `Load` does not write the entries straight
+into the world. They are held and installed at the top of the first frame that runs physics,
+before any kernel. An entry is installed if the policy is on by then and the cell still holds,
+in slot 0, the disease the blob had there; otherwise it is dropped and the count is logged. A
+save taken before that frame writes the held entries back unchanged.
+
+### The heat carries (version 21)
+
+A `kModifyMixtureCellEnergy` payment a cell cannot take goes to its gas neighbours, and what is
+still left is held for that cell's next payment. After the disease-slot list:
+
+```
+int32     count            at least 1
+per entry, 12 bytes:
+  int32   cell             padded index into this blob's grid
+  double  kj               non-zero and finite
+```
+
+Entries are in strictly increasing cell order, and written only when some cell holds a carry, so
+every other world saves exactly as before. From version 21 the disease-slot list may be empty (a
+world can hold a carry with the multi-disease policy off). A blob below version 21 loads with
+every carry at zero.
 
 ## The load path
 
@@ -242,9 +287,8 @@ To restore a run exactly, carry all of these:
 and send `kSetLoadIsRestore` **before** the `Load`. It carries no state: it makes that one `Load`
 skip the load-time state transition.
 
-With the `CellEnergyCarry` tunable on, each cell's held remainder is not in any of these,
-so a restored run starts with nothing held and can differ from the original by up to one
-float temperature step per cell that was being paid.
+The heat each cell holds for its next `kModifyMixtureCellEnergy` payment travels in the world
+blob itself (version 21), so it needs no restore message.
 
 Each of these was found because a restore that omitted it diverged from the original run:
 

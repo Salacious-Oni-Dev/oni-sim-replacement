@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -57,8 +58,29 @@ struct SaveGasCell {
   float mass[gas::kMaxSpeciesPerCell];
 };
 
+// kSaveVersionDiseaseSlots: one occupied disease slot PAST THE FIRST (ext::kSetMultiDiseasePolicy).
+// Slot 0 is `SaveDisease` above, unchanged; this is only what vanilla has no field for.
+struct SaveDiseaseSlot {
+  int32_t cell;         // padded index into this blob's own grid
+  uint8_t slot;         // 1..kSaveMaxExtraDiseaseSlots, as it sat in the world
+  uint8_t infest;       // the slot's infestation age, carried as-is
+  int32_t diseaseHash;  // by hash, as slot 0 is: the disease table's order is not the save's
+  int32_t count;        // > 0; an empty slot is not written
+  float accum;          // the slot's growth remainder, carried as-is
+};
+
+// kSaveVersionCellEnergyCarry: one cell's ONIZ carry (World::CellEnergyCarry), heat a
+// kModifyMixtureCellEnergy payment left that its cell could not yet take.
+struct SaveCellEnergyCarry {
+  int32_t cell;  // padded index into this blob's own grid
+  double kj;     // non-zero and finite; a cell holding nothing is not written
+};
+
 #pragma pack(pop)
 
+static_assert(sizeof(SaveCellEnergyCarry) == 12, "SaveCellEnergyCarry layout drift");
+
+static_assert(sizeof(SaveDiseaseSlot) == 18, "SaveDiseaseSlot layout drift");
 static_assert(sizeof(SaveCell) == 16, "SaveCell layout drift");
 static_assert(sizeof(SaveDisease) == 8, "SaveDisease layout drift");
 static_assert(sizeof(SaveBackwall) == 12, "SaveBackwall layout drift");
@@ -153,6 +175,53 @@ inline constexpr int32_t kSaveVersionElementPalette = 19;
 // Bounds a corrupt palette count before it becomes an allocation. Element indices are u16.
 inline constexpr int32_t kSaveMaxPaletteElements = 0xFFFF;
 
+// THE EXTRA DISEASE SLOTS: v19 plus one tail after the palette. Under ext::kSetMultiDiseasePolicy a cell holds up to seven
+// diseases beyond its first, and until this version a save kept slot 0 and dropped the rest.
+//
+//   int32              entryCount     >= 1
+//   SaveDiseaseSlot[]  entries        18 bytes each, strictly increasing by (cell, slot)
+//
+// SPARSE, AND THAT IS WHY IT IS A VERSION AND NOT A RECORD. A record in the extension section
+// is dense by construction -- every cell carries every component -- and seven slots of hash,
+// count, remainder and age would cost 5-11 MB on every save of a world with the policy on,
+// where almost no cell has overflowed into slot 1. A list costs 18 bytes a slot that
+// actually holds something.
+//
+// Written only when some cell has an occupied extra slot, so a vanilla world, and a policy
+// world where no two diseases ever met, still save exactly as before. Because every gate here
+// is `>=`, a v20 blob also carries the extension section (possibly with a zero count, which
+// only this version allows) and the palette.
+//
+// The growth remainder and infestation age travel with each slot, although slot 0's do not
+// (Klei's `SaveDisease` has no field for them, and `FromBlob` zeroes them). Carrying them
+// makes a restored checkpoint exact without a per-slot form of `ext::kSetDiseaseGrowth`, which
+// restores slot 0's.
+//
+// Loading does not put the entries into the world directly: the policy is a session setting
+// that may not have reached the world yet (`World::PendingDiseaseSlots`).
+inline constexpr int32_t kSaveVersionDiseaseSlots = 20;
+// Slots past the first a cell can have. `World` asserts it against `ext::kDiseaseSlots - 1`.
+inline constexpr int32_t kSaveMaxExtraDiseaseSlots = 7;
+
+// THE ONIZ CARRY: v20 plus one tail after the disease-slot list.
+//
+//   int32                  entryCount     >= 1
+//   SaveCellEnergyCarry[]  entries        12 bytes each, strictly increasing by cell
+//
+// A kModifyMixtureCellEnergy payment its cell cannot take goes to the cell's gas
+// neighbours and then into the cell's carry, held until its next payment lands it. Below this
+// version a save dropped the carry, so heat a message delivered vanished at every save.
+//
+// SPARSE, for v20's reason: only a cell that was refused a payment holds anything, so a dense
+// extension record (eight bytes on every cell) would cost megabytes to carry a few dozen
+// numbers. Written only when some cell holds a carry; a world without one saves exactly as
+// before. Every gate is `>=`, so a v21 blob also carries the v20 disease-slot list, and from
+// this version that list may be EMPTY (a zero count), as v20 let the extension section be: a
+// world can hold a carry with the multi-disease policy off.
+//
+// OLD SAVES (< v21) load with every carry zero.
+inline constexpr int32_t kSaveVersionCellEnergyCarry = 21;
+
 // One registered kSaved property as it appears in a blob. `bytes` is cell-major:
 // component `c` of cell `p` at `(p * arity + c) * stride`.
 struct SaveExtProperty {
@@ -236,6 +305,11 @@ struct SaveBlob {
   // kSaveVersionElementPalette: the element hash at each table index when this blob was written.
   // Non-empty exactly when `version >= kSaveVersionElementPalette`.
   std::vector<int32_t> element_palette;
+  // kSaveVersionDiseaseSlots. Non-empty when `version >= kSaveVersionDiseaseSlots`, except
+  // that from kSaveVersionCellEnergyCarry it may be empty.
+  std::vector<SaveDiseaseSlot> disease_slots;
+  // kSaveVersionCellEnergyCarry. Non-empty exactly when `version >= kSaveVersionCellEnergyCarry`.
+  std::vector<SaveCellEnergyCarry> cell_energy_carry;
 
   size_t Count() const { return static_cast<size_t>(width) * height; }
   int32_t GameWidth() const { return width - 2; }
@@ -493,7 +567,11 @@ inline bool DecodeSaveBlob(const uint8_t* data, size_t size, SaveBlob* out,
     // into it, so a zero count is either corruption or a writer that should have emitted v17.
     // The checkpoint carrier passes true, because a world with nothing to carry still has to
     // produce a blob a caller can hand back.
-    p = DecodeExtSection(p, end, n, /*allow_empty=*/false, &b.ext, error);
+    //
+    // From kSaveVersionDiseaseSlots a zero count IS legal: a world can have extra disease slots
+    // to save and no extension property with anything in it.
+    p = DecodeExtSection(p, end, n, /*allow_empty=*/b.version >= kSaveVersionDiseaseSlots,
+                         &b.ext, error);
     if (p == nullptr) return false;
     if (b.version >= kSaveVersionElementPalette) {
       if (end - p < 4) return fail("element palette is truncated before its count");
@@ -510,6 +588,77 @@ inline bool DecodeSaveBlob(const uint8_t* data, size_t size, SaveBlob* out,
       memcpy(b.element_palette.data(), p, static_cast<size_t>(count) * 4);
       p += static_cast<size_t>(count) * 4;
     }
+    if (b.version >= kSaveVersionDiseaseSlots) {
+      if (end - p < 4) return fail("disease slot section is truncated before its count");
+      int32_t count = 0;
+      memcpy(&count, p, 4);
+      p += 4;
+      if (count < (b.version >= kSaveVersionCellEnergyCarry ? 0 : 1)) {
+        return fail("disease slot section claims no entries; such a blob should not be at "
+                    "kSaveVersionDiseaseSlots at all");
+      }
+      if (static_cast<uint64_t>(count) > static_cast<uint64_t>(n) * kSaveMaxExtraDiseaseSlots) {
+        return fail("disease slot section claims more entries than the grid has slots");
+      }
+      if (static_cast<size_t>(end - p) < static_cast<size_t>(count) * sizeof(SaveDiseaseSlot)) {
+        return fail("disease slot section runs past the end of the blob");
+      }
+      b.disease_slots.resize(static_cast<size_t>(count));
+      memcpy(b.disease_slots.data(), p, static_cast<size_t>(count) * sizeof(SaveDiseaseSlot));
+      p += static_cast<size_t>(count) * sizeof(SaveDiseaseSlot);
+      // Validated whole here, so `World` can trust every entry's shape and has only to judge
+      // whether the world it lands in still agrees with it.
+      int64_t last = -1;
+      for (const SaveDiseaseSlot& e : b.disease_slots) {
+        if (e.cell < 0 || static_cast<size_t>(e.cell) >= n) {
+          return fail("disease slot entry names a cell outside the grid");
+        }
+        if (e.slot < 1 || e.slot > kSaveMaxExtraDiseaseSlots) {
+          return fail("disease slot entry names a slot that does not exist");
+        }
+        if (e.diseaseHash == 0 || e.count <= 0 || !std::isfinite(e.accum)) {
+          return fail("disease slot entry is empty or carries a non-finite remainder");
+        }
+        const int64_t key = static_cast<int64_t>(e.cell) * 256 + e.slot;
+        if (key <= last) {
+          return fail("disease slot entries are not strictly ordered by cell and slot");
+        }
+        last = key;
+      }
+    }
+    if (b.version >= kSaveVersionCellEnergyCarry) {
+      if (end - p < 4) return fail("cell energy carry section is truncated before its count");
+      int32_t count = 0;
+      memcpy(&count, p, 4);
+      p += 4;
+      if (count < 1) {
+        return fail("cell energy carry section claims no entries; such a blob should not be at "
+                    "kSaveVersionCellEnergyCarry at all");
+      }
+      if (static_cast<uint64_t>(count) > static_cast<uint64_t>(n)) {
+        return fail("cell energy carry section claims more entries than the grid has cells");
+      }
+      if (static_cast<size_t>(end - p) < static_cast<size_t>(count) * sizeof(SaveCellEnergyCarry)) {
+        return fail("cell energy carry section runs past the end of the blob");
+      }
+      b.cell_energy_carry.resize(static_cast<size_t>(count));
+      memcpy(b.cell_energy_carry.data(), p,
+             static_cast<size_t>(count) * sizeof(SaveCellEnergyCarry));
+      p += static_cast<size_t>(count) * sizeof(SaveCellEnergyCarry);
+      int64_t last = -1;
+      for (const SaveCellEnergyCarry& e : b.cell_energy_carry) {
+        if (e.cell < 0 || static_cast<size_t>(e.cell) >= n) {
+          return fail("cell energy carry entry names a cell outside the grid");
+        }
+        if (!std::isfinite(e.kj) || e.kj == 0.0) {
+          return fail("cell energy carry entry is zero or non-finite");
+        }
+        if (e.cell <= last) {
+          return fail("cell energy carry entries are not strictly ordered by cell");
+        }
+        last = e.cell;
+      }
+    }
     // The tail has to account for every remaining byte. A blob with slack after its last
     // record is not a blob this writer produced.
     if (p != end) return fail("extension section does not consume the rest of the blob");
@@ -520,10 +669,14 @@ inline bool DecodeSaveBlob(const uint8_t* data, size_t size, SaveBlob* out,
 }
 
 inline size_t SaveBlobPaletteSize(const SaveBlob& b);
+inline size_t SaveBlobExtSize(const SaveBlob& b);
+inline size_t SaveBlobDiseaseSlotSize(const SaveBlob& b);
+inline size_t SaveBlobCarrySize(const SaveBlob& b);
 
 inline std::vector<uint8_t> EncodeSaveBlob(const SaveBlob& b) {
   std::vector<uint8_t> out(SaveBlobFixedSize(b.version, b.width, b.height) +
-                           SaveExtSectionSize(b.ext) + SaveBlobPaletteSize(b));
+                           SaveBlobExtSize(b) + SaveBlobPaletteSize(b) +
+                           SaveBlobDiseaseSlotSize(b) + SaveBlobCarrySize(b));
   memcpy(out.data(), kSaveMagic, sizeof(kSaveMagic));
   memcpy(out.data() + 8, &b.version, 4);
   memcpy(out.data() + 12, &b.width, 4);
@@ -548,13 +701,38 @@ inline std::vector<uint8_t> EncodeSaveBlob(const SaveBlob& b) {
     memcpy(p, b.room_promoted.data(), n * sizeof(uint8_t));
     p += n * sizeof(uint8_t);
   }
-  if (!b.ext.empty()) p = EncodeExtSection(b.ext, p);
+  if (!b.ext.empty()) {
+    p = EncodeExtSection(b.ext, p);
+  } else if (b.version >= kSaveVersionDiseaseSlots) {
+    const int32_t zero = 0;
+    memcpy(p, &zero, 4);
+    p += 4;
+  }
   if (b.version >= kSaveVersionElementPalette) {
     const int32_t count = static_cast<int32_t>(b.element_palette.size());
     memcpy(p, &count, 4);
     p += 4;
     if (count > 0) memcpy(p, b.element_palette.data(), static_cast<size_t>(count) * 4);
     p += static_cast<size_t>(count) * 4;
+  }
+  if (b.version >= kSaveVersionDiseaseSlots) {
+    const int32_t count = static_cast<int32_t>(b.disease_slots.size());
+    memcpy(p, &count, 4);
+    p += 4;
+    if (count > 0) {
+      memcpy(p, b.disease_slots.data(), static_cast<size_t>(count) * sizeof(SaveDiseaseSlot));
+    }
+    p += static_cast<size_t>(count) * sizeof(SaveDiseaseSlot);
+  }
+  if (b.version >= kSaveVersionCellEnergyCarry) {
+    const int32_t count = static_cast<int32_t>(b.cell_energy_carry.size());
+    memcpy(p, &count, 4);
+    p += 4;
+    if (count > 0) {
+      memcpy(p, b.cell_energy_carry.data(),
+             static_cast<size_t>(count) * sizeof(SaveCellEnergyCarry));
+    }
+    p += static_cast<size_t>(count) * sizeof(SaveCellEnergyCarry);
   }
   return out;
 }
@@ -563,9 +741,28 @@ inline size_t SaveBlobPaletteSize(const SaveBlob& b) {
   return b.version >= kSaveVersionElementPalette ? 4 + b.element_palette.size() * 4 : 0;
 }
 
+// The extension section as a blob carries it: `SaveExtSectionSize`, except that from
+// kSaveVersionDiseaseSlots an empty section is still its four-byte zero count.
+inline size_t SaveBlobExtSize(const SaveBlob& b) {
+  if (b.ext.empty()) return b.version >= kSaveVersionDiseaseSlots ? 4 : 0;
+  return SaveExtSectionSize(b.ext);
+}
+
+inline size_t SaveBlobDiseaseSlotSize(const SaveBlob& b) {
+  return b.version >= kSaveVersionDiseaseSlots
+             ? 4 + b.disease_slots.size() * sizeof(SaveDiseaseSlot)
+             : 0;
+}
+
+inline size_t SaveBlobCarrySize(const SaveBlob& b) {
+  return b.version >= kSaveVersionCellEnergyCarry
+             ? 4 + b.cell_energy_carry.size() * sizeof(SaveCellEnergyCarry)
+             : 0;
+}
+
 inline size_t SaveBlobSize(const SaveBlob& b) {
-  return SaveBlobFixedSize(b.version, b.width, b.height) + SaveExtSectionSize(b.ext) +
-         SaveBlobPaletteSize(b);
+  return SaveBlobFixedSize(b.version, b.width, b.height) + SaveBlobExtSize(b) +
+         SaveBlobPaletteSize(b) + SaveBlobDiseaseSlotSize(b) + SaveBlobCarrySize(b);
 }
 
 }  // namespace oni_sim

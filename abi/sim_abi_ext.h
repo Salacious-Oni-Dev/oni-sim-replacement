@@ -917,6 +917,43 @@ constexpr char kRoomPromotedProperty[]    = "sim.room_promoted";      // u8,  ar
 constexpr char kDissolvedMassProperty[]   = "sim.dissolved_mass";     // f32, arity kDissolvedGasLanes
 constexpr int32_t kDissolvedGasLanes = 8;
 
+// Odour, carried by a
+// cell's GAS, one component per channel. An arbitrary unit -- whatever the emitter says it put
+// there -- because nothing physical is being conserved: odour decays, and the consequences are
+// read off thresholds a gameplay mod chooses. Registered `kSaved` and flagged
+// `kTransportFollowsGasMass` by `World` itself, with the default mixing share and the default
+// decay below; all zero in a world that smells of nothing, so such a world's blob is unchanged.
+//
+// THE ARITY IS FIXED AT THREE AND CHANGING IT IS A MAJOR BUMP: a save stores lanes by
+// number. The channels are content, named here because the sim gives each its own default rate.
+constexpr char kOdourProperty[]           = "sim.odour";              // f32, arity kOdourLanes
+constexpr int32_t kOdourLanes = 3;
+enum OdourLane : int32_t {
+  kOdourFunk = 0,   // duplicants: sweat, grime, a body that has not seen a shower
+  kOdourStink = 1,  // polluted oxygen, slime, the things a colony's air goes bad with
+  kOdourRot = 2,    // spoiled food, decaying matter, a corpse
+};
+
+// Smoke: airborne PARTICULATE,
+// in kg, carried by a cell's gas under `kTransportFollowsGasMassConserved`, and the DEPOSIT it
+// settles into, in kg, static on the cell. Both registered `kSaved` by `World` itself, AFTER
+// odour, so every earlier blob order is unchanged; both all zero in a world that burns nothing,
+// so such a world's blob is unchanged. The particulate's settle target is the deposit, set at
+// registration with the placeholder rates at `kSetGasPayloadSettle`.
+//
+// THE ARITY IS FIXED AT FOUR AND CHANGING IT IS A MAJOR BUMP: a save
+// stores lanes by number. The two properties share the lane numbering, so particulate of lane k
+// settles into deposit lane k.
+constexpr char kParticulateProperty[] = "sim.particulate";  // f32, arity kParticulateLanes
+constexpr char kDepositProperty[]     = "sim.deposit";      // f32, arity kParticulateLanes
+constexpr int32_t kParticulateLanes = 4;
+enum ParticulateLane : int32_t {
+  kParticulateSoot = 0,   // carbon from an incomplete burn
+  kParticulateAsh = 1,    // mineral residue of a burn
+  kParticulateDust = 2,   // mechanical: digging, crushing, wind
+  kParticulateSpare = 3,  // reserved; no default rate
+};
+
 // ---------------------------------------------------------------------------------------
 // kSetExtCellState -- the SEVENTH checkpoint component: the per-cell extension properties a
 // save blob does not carry.
@@ -1299,14 +1336,18 @@ static_assert(sizeof(ExtEventStreamDesc) == 60, "ExtEventStreamDesc layout drift
 //                                          One edit in the `Payload` template covers all 56.
 //   REPORTED  kExtRefusalUnknownMessage  -- a message id this DLL does not handle, on either
 //                                          the queued or the immediate path.
-//   REPORTED  kExtRefusalBadTarget       -- wired at three messages ONLY. kSetCellProperty:
+//   REPORTED  kExtRefusalBadTarget       -- wired at six messages ONLY. kSetCellProperty:
 //                                          an unregistered property index, an out-of-range
 //                                          cell, or a component outside the property's arity.
 //                                          kAddCellPropertyAmount: the same, plus a property
 //                                          that is not F32, a non-finite amount, a sum below
 //                                          zero, or -- for a liquid-carried property -- a cell
-//                                          that holds no liquid. kSetCellPropertyTransport: a property
-//                                          that is not a registered F32.
+//                                          that holds no liquid, or for a gas-carried one a
+//                                          cell that holds no gas. kSetCellPropertyTransport: a
+//                                          property that is not a registered F32.
+//                                          kSetPayloadMixing: an unregistered property
+//                                          index. kSetPayloadDecay and
+//                                          kSetGasPayloadSettle: see their comments.
 //
 //   NOT REPORTED: every other handler's own semantic refusal. Those are 50-odd separate early
 //   returns with no shared chokepoint, and pretending otherwise would let a caller read "no
@@ -1468,6 +1509,27 @@ constexpr char kAttrCanCondense[] = "sim.can_condense";
 // enthalpy of VAPORIZATION and stays one. A separate attribute rather than a sixth curve slot for
 // the reason given above: `kPhaseCurveArity` is a wire constant.
 constexpr char kAttrLatentFusion[] = "sim.latent_fusion";
+// Seventh to ninth, for combustion: the
+// three inputs of the auto-ignition candidate scan, `sim.autoignition` below. Stationeers'
+// `GasMixture.IsAutoIgnition` asks "fuel above a minimum, T above that
+// fuel's auto-ignition temperature", and `Atmosphere.TryCombust` adds
+// "oxidiser present". An ONI cell holds one element, so the oxidiser is a NEIGHBOUR's element
+// (or a species in the same promoted-room mixture), and each input is one per-element number:
+//   * `sim.autoignition_k`      -- K, keyed by the FUEL GAS. Stationeers: CH4 and H2 573.15,
+//                                  alcohol 673.15 (Stationeers' `Chemistry`).
+//   * `sim.autoignition_min_kg` -- kg, keyed by the fuel gas: the least fuel a cell must hold.
+//                                  Stationeers' minimum is moles (`MinCombustionMoles`); a
+//                                  cell's unit is mass, so the managed side converts. Absent
+//                                  reads 0 (any mass > 0 qualifies).
+//   * `sim.oxidiser`            -- a weight > 0, keyed by the OXIDISER (Oxygen 1). Zero or
+//                                  absent means "not an oxidiser". A weight rather than a flag
+//                                  so a later slice can rank oxidisers without a wire change;
+//                                  the scan only tests > 0.
+// Not seeded, like the five above: a sim nobody has described has no fuel, the scan never runs,
+// and every offline scenario stays byte-identical by construction.
+constexpr char kAttrAutoIgnitionK[] = "sim.autoignition_k";
+constexpr char kAttrAutoIgnitionMinKg[] = "sim.autoignition_min_kg";
+constexpr char kAttrOxidiser[] = "sim.oxidiser";
 
 // The declaration cap, for the same reason `kExtMaxEventStreams` is one: the index is a wire
 // value, `Find` walks the descriptors linearly, and a mod registering in a loop should hit a
@@ -1780,6 +1842,31 @@ constexpr int32_t kSetCellPropertyTransport = 0x4F4E494D;  // "ONIM"
 enum CellPropertyTransport : int32_t {
   kTransportStatic = 0,
   kTransportFollowsLiquidMass = 1,
+  // Odour. The GAS twin of the value above, with one deliberate difference:
+  // a gas-carried amount is NOT CONSERVED and is not ledgered. Every kernel that moves gas between
+  // cells moves the same share of it (the pressure sweep, every swap, a gas shoved aside), and
+  // `StepPayloadMixing` evens it out between neighbouring gas cells of ANY gas, but gas that
+  // leaves the grid -- consumed, condensed, deleted, pumped out -- takes its share nowhere: the
+  // mixing pass zeroes the amount on any cell that is no longer gas, and a consumer that takes
+  // part of a cell leaves the whole amount behind on what remains. Nothing reports either.
+  //
+  // That is the right contract for what it was built for (odour, which also DECAYS -- see
+  // kSetPayloadDecay) and the wrong one for a tracer that must balance; a caller who needs a
+  // conserved gas amount needs the release and consume records the liquid half has, and this
+  // value does not provide them. A property is carried by liquid or by gas, never both: setting
+  // one clears the other.
+  kTransportFollowsGasMass = 2,
+  // Smoke. The gas carrier with the value
+  // above's one deliberate difference removed: CONSERVED INSIDE THE GRID. It moves, swaps and
+  // mixes exactly as `kTransportFollowsGasMass` does, but where that value zeroes the amount on a
+  // cell whose gas has gone (`ClearCell`, and the scrub in `StepPayloadMixing` that catches every
+  // other in-grid exit -- condensed, emptied, replaced, dug), this one moves it whole into the
+  // property's SETTLE TARGET on the same cell (`kSetGasPayloadSettle`), and with no target set it
+  // leaves the amount where it is. So the sum of a conserved property and its target over the
+  // grid changes only by messages. Decay is refused, as for a liquid-carried amount. NOT YET
+  // CONSUMED WITH THE GAS: a consumer that takes a cell's gas leaves the amount behind on the
+  // cell (conserved, concentrated); consume records are a later addition.
+  kTransportFollowsGasMassConserved = 3,
 };
 
 #pragma pack(push, 4)
@@ -1860,7 +1947,12 @@ static_assert(sizeof(LiquidPayloadConsumed) == 24, "LiquidPayloadConsumed layout
 // ("sim.message_refused", kExtRefusalBadTarget) rather than clamped: a clamp would quietly
 // create the difference. F32 properties only. An add to a liquid-carried property
 // (kTransportFollowsLiquidMass) in a cell that holds no liquid is refused the same way: the
-// amount would have no liquid to ride and would sit there until some arrived.
+// amount would have no liquid to ride and would sit there until some arrived. So is one to a
+// gas-carried property (kTransportFollowsGasMass) in a cell that carries no gas -- EXCEPT a
+// positive add to a CONSERVED one (kTransportFollowsGasMassConserved) with a
+// settle target (kSetGasPayloadSettle): that lands whole in the target's same component on the
+// same cell, as the amount of a cell whose gas leaves it does. A negative add, or a conserved
+// property with no target, is still refused there.
 constexpr int32_t kAddCellPropertyAmount = 0x4F4E494E;  // "ONIN"
 
 #pragma pack(push, 4)
@@ -2148,6 +2240,208 @@ struct SetPayloadMixingMessage {
 };
 #pragma pack(pop)
 static_assert(sizeof(SetPayloadMixingMessage) == 8, "SetPayloadMixingMessage layout drift");
+// kSetMultiDiseasePolicy -- how many diseases one cell may hold.
+//
+// The ids are contiguous by design (see kExtMessageIdLast), so two changes adding a message
+// both take the next one and collide; the build catches it, and whoever lands second moves.
+//
+// Vanilla stores ONE disease per cell: `diseaseIdx` is a single uint8 with 0xFF for clean, and
+// when two different diseases meet, `Disease::AddDiseaseToCell` does not let them
+// coexist -- `MergeDiseaseCounts` (sim/disease.h) runs an asymmetric fight and one of them is
+// destroyed. That is not an approximation of contamination; it is a hard limit of the
+// representation, and it is why a per-cell smell, a per-cell contaminant or any second
+// payload cannot ride the germ grid however much it behaves like one.
+//
+// `kMultiDiseasePerCell` gives a cell `kDiseaseSlots` independent slots, each holding what one
+// disease holds today (index, count, growth remainder, infestation age). Two diseases meeting
+// now both survive and diffuse, grow and decay on their own temperature bands, which is the
+// point: the bands are per disease and a single slot could only ever apply one of them.
+//
+// THE FACADE IS UNCHANGED AND THAT IS WHY THIS COSTS NO ABI. `diseaseIdx` and `diseaseCount`
+// appear in ModifyCell, AddElement, the emitter and consumer state, SpawnOreInfo and the
+// published per-cell arrays, and none of them moves. Inbound, a message carries one disease
+// and lands in the slot that matches it or claims a free one. Outbound, the published arrays
+// report the DOMINANT slot by the same `count * strength` ordering the merge already uses, so
+// the germ overlay, PrimaryElement pickup, tooltips and Grid.DiseaseIdx keep working untouched.
+// A caller that never sends this message cannot tell the difference.
+//
+// OVERFLOW DEGRADES TO VANILLA, EXACTLY. A further disease arriving at a cell whose slots are
+// all full runs today's `MergeDiseaseCounts` between the newcomer and the WEAKEST resident.
+// That is not a new rule invented for the boundary; it is the rule the whole grid uses today,
+// applied where the slots run out. So the failure mode of the new model is the current model,
+// which is a behaviour players already understand, and with at most `kDiseaseSlots` diseases
+// in play no merge ever fires.
+//
+// Default `kMultiDiseaseVanilla`, so the fork stays bit-exact against Klei until this is sent:
+// with the policy off, slot 0 is the only slot ever written, the extra storage is never
+// allocated, and every kernel takes the path it takes today. Kept on the Sim rather than the
+// World for kSetBlockedGasAddPolicy's reason -- it is a session setting that an Allocate or a
+// Load must not reset, and it is not saved -- and re-applied to the World at the top of each
+// frame, so a world that is loaded or reallocated comes back with its slots.
+//
+// PERSISTED since save blob v20 (`kSaveVersionDiseaseSlots`, sim/saveblob.h). Slot 0 is saved
+// where it always was; the slots past it travel as a sparse list, with their growth remainder
+// and infestation age, only when some cell has one. A load HOLDS them until the top of the
+// first physics frame, after this policy has reached the world: installed there if the policy
+// is on, dropped and reported if it is off -- which is what switching the policy off does to
+// them anyway. So a mod that sends this message after the game loads still gets its slots back,
+// as long as the message lands before the first frame that runs physics.
+//
+// WHAT IT DOES NOT DO. It does not add a way to send two diseases in one message, because no
+// caller can express that today and none needs to. It does not change the disease TABLE, the
+// growth rules, or any threshold. And it is not a fix for `germvac`, which is closed.
+constexpr int32_t kSetMultiDiseasePolicy = 0x4F4E4952;  // "ONIR"
+
+enum MultiDiseasePolicy : int32_t {
+  kMultiDiseaseVanilla = 0,   // one disease per cell; the loser of a meeting is destroyed
+  kMultiDiseasePerCell = 1,   // up to kDiseaseSlots coexist; the merge fires only on overflow
+};
+
+// How many diseases one cell may hold under `kMultiDiseasePerCell`.
+//
+// Eight. Vanilla ships five -- FoodGerms, SlimeGerms, PollenGerms,
+// ZombieSpores and RadiationPoisoning behind the DLC check -- so eight holds every vanilla
+// disease at once with three lanes spare for mods, which is the difference between a
+// vanilla-fidelity fix and a platform surface.
+//
+// THIS CONSTANT IS NOT AN ABI SURFACE, deliberately, and that asymmetry is load-bearing. It is
+// not a registry arity a mod declares and no struct in this header is sized by it; a caller
+// reads it back through `SIM_ExtMultiDiseaseSlots` rather than compiling it in. Changing it
+// later costs a save-blob version bump, not a MAJOR ABI bump -- unlike a cell property's
+// arity, which is fixed at registration.
+constexpr int32_t kDiseaseSlots = 8;
+
+#pragma pack(push, 4)
+struct SetMultiDiseasePolicyMessage {
+  int32_t policy;  // a MultiDiseasePolicy; any other value is refused and changes nothing
+};
+#pragma pack(pop)
+static_assert(sizeof(SetMultiDiseasePolicyMessage) == 4,
+              "SetMultiDiseasePolicyMessage layout drift");
+
+// int32_t SIM_ExtMultiDiseaseSlots(void);
+//
+// How many slots a cell has under the policy: `kDiseaseSlots` when it is on, 1 when it is off,
+// and 1 when there is no sim. A caller sizes the buffer it passes to
+// `SIM_ExtReadCellDiseases` from this rather than from a compiled-in constant, which is what
+// lets the count change without a MAJOR bump.
+//
+// int32_t SIM_ExtReadCellDiseases(int32_t gameCell, ExtCellDisease* out, int32_t max);
+//
+// Reads every disease a cell holds, dominant FIRST, and returns how many it has -- which may
+// exceed `max`, so the return value sizes the buffer rather than reporting the copy, in the
+// shape `SIM_ExtElementAttributeKeys` already has. Returns 0 for a clean cell, an out-of-range
+// cell, or no sim, all three of which mean "there is nothing to read".
+//
+// With the policy OFF this still works and returns 0 or 1, so a consumer written against it
+// does not need two code paths. That is the point of exposing a count rather than a flag.
+//
+// Takes the worker barrier: this reads live grid state mid-frame otherwise.
+
+// DEFINED IN `abi/sim_ext_api.h`, not here, and this is an alias rather than a second copy,
+// for the reason `ExtEventStreamDesc` above gives: it appears in an EXPORT'S SIGNATURE
+// (`SIM_ExtReadCellDiseases`), and two definitions of a type a function takes cannot be checked
+// against each other by any compiler. There is one copy.
+using ExtCellDisease = ::OniExtCellDisease;
+static_assert(sizeof(ExtCellDisease) == 12, "ExtCellDisease layout drift");
+
+// "sim.extra_disease_consumed" -- the germs a consumer took that ConsumedMassInfo cannot name.
+//
+// THE PROBLEM THIS SOLVES IS A STRUCT SIZE, NOT A DESIGN CHOICE. An `ElementConsumer` or a
+// `MassConsumption` message takes a share of a cell's mass and the same share of its germs,
+// and it reports them in `ConsumedMassInfo` -- a VANILLA 20-byte struct, laid out by Klei,
+// carrying exactly one `diseaseIdx` and one `diseaseCount`. Under `kMultiDiseasePerCell` the
+// consumer can take up to `kDiseaseSlots` diseases in one pass and has one field to say so in.
+// Widening that struct is not available: the game's own managed code reads the array it lives
+// in, so a byte added there stops this DLL being a drop-in replacement, which is a MAJOR bump
+// for a feature nobody asked for at that price.
+//
+// So the dominant disease keeps going out through `ConsumedMassInfo` exactly as it does today
+// -- a mod that never subscribes to this stream sees no change whatsoever -- and the OTHER
+// slots ride out beside it on this stream, keyed by the same `{kind, id}` pair
+// `sim.liquid_payload_consumed` uses, because they identify the same consumer in the same two
+// ways. One record per disease, emitted in the frame the consumption happened.
+//
+// WHAT IT DOES NOT CARRY. No mass and no temperature: those are the consumed mass's, they are
+// already in `ConsumedMassInfo`, and repeating them per disease would invite a reader to add
+// them up. No cell either -- a flood consumer drains many cells into one report and there is
+// no single cell to name, which is the same reason `LiquidPayloadConsumed` has none.
+#pragma pack(push, 4)
+struct ExtraDiseaseConsumed {
+  int32_t kind;        // LiquidPayloadConsumerKind (0, 1), or a hand-off kind below (2, 3)
+  int32_t id;
+  int32_t diseaseIdx;  // table index; never 0xFF in a returned row
+  int32_t count;       // germs, always > 0
+};
+#pragma pack(pop)
+static_assert(sizeof(ExtraDiseaseConsumed) == 16, "ExtraDiseaseConsumed layout drift");
+
+// `ExtraDiseaseConsumed::kind` past the two consumer kinds: HAND-OFFS. The grid
+// gave the game a record with room for one disease -- `spawnOreInfo`, or a falling-liquid
+// record -- and these are the germs of the cell's OTHER diseases that went with it, the same
+// share of each that slot 0's record carries. `id` is the record's game cell. Without these the
+// extras at these sites would stay behind or be destroyed with the cell.
+constexpr int32_t kExtraDiseaseHandedOffOre = 2;
+constexpr int32_t kExtraDiseaseHandedOffFallingLiquid = 3;
+
+constexpr char kStreamExtraDiseaseConsumed[] = "sim.extra_disease_consumed";
+
+
+// ---------------------------------------------------------------------------------------
+// `sim.autoignition` -- THE AUTO-IGNITION CANDIDATES (combustion).
+//
+// One record per gas cell that, after a frame's physics substeps, passes Stationeers'
+// auto-ignition test (see `kAttrAutoIgnitionK`): its element carries `sim.autoignition_k`, it
+// holds at least `sim.autoignition_min_kg` of it (and more than zero), its temperature is ABOVE
+// the threshold (strict, as `IsAutoIgnition`'s `>`), and an oxidiser is reachable -- one of its
+// eight neighbours holds an element with `sim.oxidiser` > 0 and mass > 0, or a mixture slot of
+// such a species with mass.
+//
+// A promoted room's mixture (gas_rooms.h) is tested as well: a cell whose mixture slots hold a
+// fuel species at or over its minimum AND an oxidiser species with mass, at the cell's shared
+// temperature above the fuel's threshold, emits a record with `kAutoIgnitionMixture` set; with
+// the oxidiser found IN the cell, `kAutoIgnitionOxidiserInCell` is set too -- Stationeers' own
+// shape, one atmosphere holding both. A cell's single-element fuel with an oxidiser slot in the
+// same cell sets only the latter. `oxidiserNeighbours` always reports the eight neighbours.
+// A cell can emit more than one record: one for its element and one per qualifying fuel slot.
+//
+// A CANDIDATE, NOT A BURN. The sim burns nothing: the managed side reads the list and burns
+// through `OniFramework.Combustion.BurnAt`, one code path for wood and gas (scope 3.1). The list
+// is the expensive half -- a full-grid managed scan every tick is what this exists to avoid.
+//
+// Emitted once per frame that ran at least one substep, after the last one
+// (`StepAutoIgnitionScan`, sim/ignition.h). A frame that ran none moved nothing and emits
+// nothing. Zero work unless the stream is subscribed AND some element carries
+// `sim.autoignition_k`.
+#pragma pack(push, 4)
+struct AutoIgnitionCandidate {
+  int32_t cell;                // GAME cell index
+  uint16_t fuelElement;        // element table index of the fuel (the cell's, or the species')
+  uint8_t oxidiserNeighbours;  // bit k set: neighbour k holds an oxidiser (kAutoIgnitionDir*)
+  uint8_t flags;               // kAutoIgnitionMixture | kAutoIgnitionOxidiserInCell
+  float temperatureK;
+  float fuelKg;                // the fuel mass in the cell (the species' mass for a mixture)
+};
+#pragma pack(pop)
+static_assert(sizeof(AutoIgnitionCandidate) == 16, "AutoIgnitionCandidate layout drift");
+
+// Neighbour bits, counter-clockwise from the right. Game rows grow UP (y + 1 is the cell above).
+constexpr uint8_t kAutoIgnitionDirRight = 1u << 0;      // x+1, y
+constexpr uint8_t kAutoIgnitionDirUpRight = 1u << 1;    // x+1, y+1
+constexpr uint8_t kAutoIgnitionDirUp = 1u << 2;         // x,   y+1
+constexpr uint8_t kAutoIgnitionDirUpLeft = 1u << 3;     // x-1, y+1
+constexpr uint8_t kAutoIgnitionDirLeft = 1u << 4;       // x-1, y
+constexpr uint8_t kAutoIgnitionDirDownLeft = 1u << 5;   // x-1, y-1
+constexpr uint8_t kAutoIgnitionDirDown = 1u << 6;       // x,   y-1
+constexpr uint8_t kAutoIgnitionDirDownRight = 1u << 7;  // x+1, y-1
+// `flags`: the FUEL is a species of the cell's promoted-room mixture, not its single element.
+constexpr uint8_t kAutoIgnitionMixture = 1u << 0;
+// `flags`: an oxidiser with mass is in the cell itself (a mixture slot, or for a mixture fuel
+// the cell's own element). Qualifies on its own, with `oxidiserNeighbours` possibly zero.
+constexpr uint8_t kAutoIgnitionOxidiserInCell = 1u << 1;
+
+constexpr char kStreamAutoIgnition[] = "sim.autoignition";
+
 
 // ---------------------------------------------------------------------------------------
 // kSetDissolvedTint -- WATER THAT LOOKS LIKE IT IS CARRYING SOMETHING (Layer C).
@@ -2199,9 +2493,7 @@ static_assert(sizeof(SetPayloadMixingMessage) == 8, "SetPayloadMixingMessage lay
 // `enabled` defaults to 0.
 constexpr int32_t kSetDissolvedTint = 0x4F4E4953;  // "ONIS"
 
-// "ONIR" (0x4F4E4952) is deliberately SKIPPED: it is reserved for a message not in this
-// release. A gap in this space costs nothing, and two messages sharing an id would be read as
-// each other.
+// "ONIR" (0x4F4E4952) is `kSetMultiDiseasePolicy` above.
 
 // What a caller who has not thought about it should send. 10 g/kg is where the chain actually
 // operates -- carbon dioxide's Henry saturation in water is about 1.7 g/kg at one atmosphere and
@@ -2226,6 +2518,189 @@ struct SetDissolvedTintMessage {
 };
 #pragma pack(pop)
 static_assert(sizeof(SetDissolvedTintMessage) == 76, "SetDissolvedTintMessage layout drift");
+
+// kSetPayloadDecay -- how fast a GAS-carried amount fades away (odour).
+//
+// Per component, a half-life in GAME SECONDS and one floor per property. Each substep every
+// component of every gas cell is multiplied by 2^(-kSubstepSeconds / halfLifeSeconds), and a
+// component that falls below `floor` is set to exactly zero -- so a room aired out reads zero
+// rather than a denormal forever, and a world whose odour has all decayed stops paying for the
+// pass: the frame recounts a decaying property and drops its nonzero latch when nothing is left.
+//
+// `halfLifeSeconds <= 0` switches decay off for that component, which is every property's
+// default; the sim gives its own `sim.odour` the three rates below at registration. A mod's
+// property decays only if its owner says so.
+//
+// REFUSED, on "sim.message_refused" (kExtRefusalBadTarget), for a property index nobody
+// registered, a component outside its arity, a non-finite value, and a property that is not
+// `kTransportFollowsGasMass`. The last is the one worth explaining: a liquid-carried amount is
+// CONSERVED and ledgered, and a decay pass that deleted part of it would leave its released and
+// consumed records failing to balance by exactly the amount decayed, with nothing saying why.
+// Switching a property's transport away from gas resets its decay to off, so a rate cannot sit
+// stored where a later transport message would silently bring it to life.
+//
+// IT IS NOT SAVED, exactly as kSetPayloadMixing is not: it is a statement about the property,
+// which is re-registered every session. The sim re-applies its own defaults to `sim.odour`.
+//
+// THE DEFAULTS ARE PLACEHOLDERS, and are named as such rather than derived. A real odour fades
+// by dilution, which transport and mixing already do, and by adsorption and oxidation, whose
+// rates depend on surfaces this grid does not model. What a half-life stands in for here is
+// "how long a smell lingers in still air", which is a gameplay number. Ordered so that the
+// three channels feel different -- a body's funk clears fastest, a colony's stale air slower,
+// rot slowest -- and in the units a player sees: ONI's cycle is 600 s, so funk lingers about a
+// fifth of a cycle, stink about half and rot a whole cycle. Layer C balances them; this message
+// is why that needs no rebuild.
+constexpr int32_t kSetPayloadDecay = 0x4F4E4954;  // "ONIT"
+
+// `SetPayloadDecayMessage::component`: every component of the property at once.
+constexpr int32_t kPayloadDecayAllComponents = -1;
+
+constexpr float kOdourDefaultHalfLifeFunk = 120.0f;   // seconds; a fifth of a cycle
+constexpr float kOdourDefaultHalfLifeStink = 300.0f;  // half a cycle
+constexpr float kOdourDefaultHalfLifeRot = 600.0f;    // one cycle
+constexpr float kOdourDefaultFloor = 0.001f;          // below this a component reads zero
+
+#pragma pack(push, 4)
+struct SetPayloadDecayMessage {
+  int32_t propertyIdx;      // from kRegisterCellProperty / SIM_ExtCellPropertyIndex
+  int32_t component;        // 0..arity-1, or kPayloadDecayAllComponents
+  float   halfLifeSeconds;  // game seconds; <= 0 switches decay off for the component(s)
+  float   floor;            // per PROPERTY, whatever `component` says; below it a component is 0
+};
+#pragma pack(pop)
+static_assert(sizeof(SetPayloadDecayMessage) == 16, "SetPayloadDecayMessage layout drift");
+
+// ---------------------------------------------------------------------------------------
+// kSetGasPayloadSettle -- how fast a CONSERVED gas-carried amount settles out of the air, and
+// where it goes (smoke).
+//
+// A property under `kTransportFollowsGasMassConserved` may name a SETTLE TARGET: another
+// registered F32 property of the same arity that is STATIC (follows neither liquid nor gas).
+// Each substep the gas half of `StepPayloadMixing` moves, per component, the share
+// `1 - 2^(-dt * m / halfLife)` of a gas cell's amount into the same component of the target on
+// the same cell, where `m` is `surfaceMultiplier` when the cell borders a solid cell (left, right,
+// above or below) and 1 otherwise -- particles meet a wall or a floor sooner than still air lets
+// them fall. And a cell that no longer holds gas has its whole amount moved there (see the
+// transport value). One number leaves one lane and enters the other, so it conserves by
+// construction, like `MixLanes`.
+//
+// `component` of `kPayloadDecayAllComponents` sets every component's half-life. The target and
+// the multiplier are per PROPERTY, whatever `component` says. `targetPropertyIdx` of -1 clears
+// the target, which switches settling off and leaves a gasless cell's amount where it is.
+//
+// REFUSED, on "sim.message_refused" (kExtRefusalBadTarget), for a property that is not
+// `kTransportFollowsGasMassConserved`, a component outside its arity, a non-finite value, and a
+// target that is unregistered, itself, not F32, of a different arity, or carried by liquid or
+// gas. `surfaceMultiplier` below 1 is clamped to 1: a wall cannot slow settling down.
+//
+// NOT SAVED, as kSetPayloadDecay is not: a statement about the property, re-sent every
+// session. The sim re-applies its own defaults to `sim.particulate` at registration.
+//
+// THE DEFAULTS ARE PLACEHOLDERS, named as such: real settling depends on particle size, which
+// the grid does not model. Ordered so the lanes feel different -- dust (coarse) falls fastest,
+// ash next, soot (fine) lingers longest -- in the units a player sees (a cycle is 600 s). They are
+// not balanced yet. The spare lane gets no rate.
+constexpr int32_t kSetGasPayloadSettle = 0x4F4E4959;  // "ONIY"
+
+constexpr float kParticulateDefaultHalfLifeSoot = 1800.0f;  // three cycles in still open air
+constexpr float kParticulateDefaultHalfLifeAsh = 600.0f;    // one cycle
+constexpr float kParticulateDefaultHalfLifeDust = 300.0f;   // half a cycle
+constexpr float kParticulateDefaultSurfaceMultiplier = 4.0f;
+
+#pragma pack(push, 4)
+struct SetGasPayloadSettleMessage {
+  int32_t propertyIdx;        // from kRegisterCellProperty / SIM_ExtCellPropertyIndex
+  int32_t component;          // 0..arity-1, or kPayloadDecayAllComponents
+  float   halfLifeSeconds;    // game seconds; <= 0 switches settling off for the component(s)
+  float   surfaceMultiplier;  // per PROPERTY; >= 1, the rate multiplier beside a solid cell
+  int32_t targetPropertyIdx;  // per PROPERTY; a static F32 of the same arity, or -1 for none
+};
+#pragma pack(pop)
+static_assert(sizeof(SetGasPayloadSettleMessage) == 20, "SetGasPayloadSettleMessage layout drift");
+
+// ---------------------------------------------------------------------------------------
+// kModifyMixtureCellEnergy -- HEAT INTO A CELL THE MIXTURE LAYER HOLDS.
+//
+// Klei's `ModifyCellEnergy` (ApplyCellEnergy, buildings.h's DeliverCellEnergy) refuses a cell
+// whose element has no phase. A promoted room keeps its gas in the mixture slots and its cells
+// read Vacuum with no mass, so every `SimMessages.ModifyEnergy` into a promoted room is refused
+// and booked as `cell_energy_refused` -- deleted. Found in a sprinkler test: the
+// falling-liquid exchange read every cell under the spray as vacuum, and no path in the sim or
+// the framework could put heat into, or take it out of, the gas there. A gas ModifyCell carries
+// heat IN as m*c*T (MixGasIntoPromotedCell), but nothing could take sensible heat OUT: a drop
+// warming without boiling could not cool the room.
+//
+// Adds `kilojoules` (negative cools) to the cell's ONE shared temperature, priced against the
+// heat capacity of everything the cell holds -- the vanilla PhaseEntry's m*c when its element
+// has a phase, plus every occupied mixture slot's m*c, the same sum BlendGasTemperatureIntoCell
+// weighs by. On a cell with no mixture slots it is Klei's arithmetic without the ceiling.
+//
+// REFUSED, and the whole amount booked as `cell_energy_refused`, only for a cell outside the game
+// grid. A non-finite `kilojoules` is dropped and booked nowhere, since it would poison every
+// later ledger sum.
+//
+// CLAMPED to [`CellEnergyMinTemperature`, `MaxTemperature`] (1 K and 10000 K, Klei's own clamp).
+//
+// NOTHING ELSE IS DELETED. Refusing a cell holding no more than `CellEnergyMinMassKg` (Klei's
+// 1 g floor) in both layers, or the clamp's cut, would delete heat. Instead what
+// the cell cannot take is offered to its four orthogonal gas neighbours in the same world (each
+// within its own clamp), and the rest is held in the cell's `CellEnergyCarry`
+// until its next payment lands it. Ledger fields 41/42 (`SIM_DebugEnergyLedger`) say why (mass
+// floor / clamp), 43 how much the neighbours took (also in field 11), 44 how much was held (also
+// in field 40). The carry is saved (save blob v21, kSaveVersionCellEnergyCarry). No ceiling argument: Klei's `maxTemperature` is
+// a building's overheat guard, and a caller moving heat between two bodies already knows where
+// the heat came from. With `CellEnergyCarry` on, the float rounding remainder is held for the
+// cell's next payment as Klei's message holds it.
+//
+// THE LEDGER. The share that lands on the vanilla PhaseEntry's own m*c is booked as
+// `cell_energy_msg`, as Klei's message books what it lands. The share that lands in the mixture
+// slots is booked nowhere: the mixture layer is outside the vanilla ledger (its mass entered as
+// `consumed`), and a gas ModifyCell into it books nothing for the same reason.
+//
+// STATE TRANSITION. Klei's message runs `DoStateTransition` on the cell it heats; this one does
+// too when the PhaseEntry holds a phase, so a vanilla cell behaves as Klei's would. Mixture
+// slots have no transition in the sim at all (a steam slot below 373 K stays steam); that is a
+// property of the mixture layer, not of this message, and is not changed here.
+//
+// Queued, an operation applied during the drain, AFTER the `ModifyCell`s of the same frame
+//, so heat sent with a same-frame gas add
+// meets the capacity that add left, mixture slot included. Does not activate volume
+// fractions: a world with no mixture sees Klei's arithmetic on its PhaseEntry and nothing else.
+constexpr int32_t kModifyMixtureCellEnergy = 0x4F4E495A;  // "ONIZ"
+
+#pragma pack(push, 4)
+struct ModifyMixtureCellEnergyMessage {
+  int32_t cellIdx;
+  float kilojoules;  // signed; negative cools
+};
+#pragma pack(pop)
+static_assert(sizeof(ModifyMixtureCellEnergyMessage) == 8,
+              "ModifyMixtureCellEnergyMessage layout drift");
+
+// ---------------------------------------------------------------------------------------
+// kPromoteRoomAbsorb -- PROMOTE A ROOM AND TAKE ITS AIR IN (Steam Room).
+//
+// `kPromoteRoom` flips a room's owner bit and nothing else, so the room's vanilla gas stays in
+// the vanilla grid, where no reader of a promoted room looks: the room reads as empty and its
+// air is frozen. This is the same
+// promotion WITH the room's gas moved into the mixture in the same step, the half the blocked
+// gas-add policy already does on its own initiative (`PromoteRoomAndAbsorbGas`,
+// sim/gas_rooms.h). A building that makes its room a mixture room (the Sauna, which vents steam
+// into it) sends this, not `kPromoteRoom`.
+//
+// The room graph is brought up to date first: built if the world has none, rebuilt if a
+// geometry change is pending, so the promotion is written against this frame's rooms. A cell
+// in no room (solid, or not open to the graph) does nothing. Idempotent: an already-promoted
+// room has no vanilla gas left to move. The moved mass leaves the vanilla ledger through
+// `consumed`, as `kRemoveVanillaMass` books it.
+constexpr int32_t kPromoteRoomAbsorb = 0x4F4E495B;  // "ONI[" (follows "ONIZ", above)
+
+#pragma pack(push, 4)
+struct PromoteRoomAbsorbMessage {
+  int32_t cellIdx;
+};
+#pragma pack(pop)
+static_assert(sizeof(PromoteRoomAbsorbMessage) == 4, "PromoteRoomAbsorbMessage layout drift");
 
 // ---------------------------------------------------------------------------------------
 // kSetEffervescence -- SUPERSATURATED LIQUID FIZZES.
@@ -2298,7 +2773,7 @@ static_assert(sizeof(SetDissolvedTintMessage) == 76, "SetDissolvedTintMessage la
 // The records go out on "sim.liquid_payload_released" with reason
 // `kPayloadReleasedEffervescence`, and the managed side spawns them as bubbles in the cell --
 // which then rise, and on the way strip more gas out of any supersaturated water they cross
-// (C4). A fizzing column feeds itself, which is the physics of a shaken bottle.
+//. A fizzing column feeds itself, which is the physics of a shaken bottle.
 //
 // WHY THE SIM, and not a managed pass. The criterion needs the whole column above each cell,
 // every cell, on a cadence -- a managed sweep would have to read the dissolved property through
@@ -2325,8 +2800,6 @@ static_assert(sizeof(SetDissolvedTintMessage) == 76, "SetDissolvedTintMessage la
 // assemblies, so there is nothing here to match or to diverge from.
 constexpr int32_t kSetEffervescence = 0x4F4E4955;  // "ONIU"
 
-// "ONIT" (0x4F4E4954) is deliberately SKIPPED, the same way "ONIR" is: it is reserved for a
-// message not in this release. See `kExtMessageReservedIds`.
 
 // Fizz once the cell holds 10% more than the pressure on it can keep in solution. Real water
 // in a vessel nucleates on its walls and on particles at small supersaturations (homogeneous
@@ -2388,7 +2861,99 @@ constexpr int32_t kEffervescenceCensusSurfaceKg = 24;
 constexpr int32_t kEffervescenceCensusSurfaceUptakes = 25;
 constexpr int32_t kEffervescenceCensusSurfaceUptakeKg = 26;
 constexpr int32_t kEffervescenceCensusSurfaceUptakeHeatKJ = 27;
-constexpr int32_t kEffervescenceCensusFields = 28;
+// hydrostatics phase H2: with `HydrostaticsEnabled` on, a column capped by a solid whose cells
+// the hydrostatic pass covered is no longer "never fizzes". It reads `HydroReferencePa` plus the
+// confined top pressure the solve found, plus its own head, and its fizzes
+// are booked here, not in the three cap kinds above. 0 with the mode off.
+constexpr int32_t kEffervescenceCensusFizzConfined = 28;
+constexpr int32_t kEffervescenceCensusKgConfined = 29;
+constexpr int32_t kEffervescenceCensusFields = 30;
+
+// LIQUID HYDROSTATICS, phase H1 (sim/hydrostatic.h; off unless the tunable
+// `HydrostaticsEnabled` is 1). `SIM_DebugHydrostaticCensus` fields, one double each. The first
+// six are cumulative since the sim was initialised; the last four describe the most recent pass
+// (one region's `StepHydrostatic` call) and are overwritten by the next.
+//   Passes          StepHydrostatic calls that ran
+//   FaceMoves       same-liquid faces that moved mass
+//   FluxKg          kg moved across those faces
+//   PushUpKg        kg the column step moved up, overfill pushed toward the surface
+//   PullDownKg      kg the column step moved down, a lower cell refilled from above
+//   EnergyResidualKJ  kJ the grid gained across the pass's transfers (float rounding; the energy
+//                   ledger's `mover` row is charged the same amount)
+//   Segments        vertical liquid runs in the last pass
+//   Confined        of those, runs whose full top cell sits under a solid or a
+//                   liquid-impermeable cell (with `HydroSolver` 0, H1 keeps them rigid: they give
+//                   but take no inflow past their free room; with 1 the solve finds their top
+//                   pressure)
+//   OverfillHeldKg  mass above rho * 1 m^3 left in the region after the pass
+//   MaxPressurePa   the highest cell-floor pressure in the last pass
+constexpr int32_t kHydroCensusPasses = 0;
+constexpr int32_t kHydroCensusFaceMoves = 1;
+constexpr int32_t kHydroCensusFluxKg = 2;
+constexpr int32_t kHydroCensusPushUpKg = 3;
+constexpr int32_t kHydroCensusPullDownKg = 4;
+constexpr int32_t kHydroCensusEnergyResidualKJ = 5;
+constexpr int32_t kHydroCensusSegments = 6;
+constexpr int32_t kHydroCensusConfined = 7;
+constexpr int32_t kHydroCensusOverfillHeldKg = 8;
+constexpr int32_t kHydroCensusMaxPressurePa = 9;
+// Phase H2, the implicit solve (`HydroSolver` 1). Appended: the export copies
+// min(capacity, fields), so a reader built for the 10-field census still reads its 10.
+//   Bodies          connected bodies (segments joined by same-liquid faces) in the last pass
+//   SolveIterations conjugate-gradient iterations, cumulative
+//   WorstResidualKg the largest mass-balance error any segment was left with in the last pass
+//   SiphonBreaks    confined tops the solve wanted below -HydroReferencePa, clamped there and
+//                   left to break, cumulative
+//   SealedBodies    bodies with no free surface in the last pass, read through the bulk modulus
+//   MaxConfinedPa   the highest confined top pressure in the last pass (0 when none)
+//   ApplyRounds     rounds the last pass applied its face fluxes in (1 when no face moved more
+//                   than a quarter cell; up to 64 for a fast pipe)
+constexpr int32_t kHydroCensusBodies = 10;
+constexpr int32_t kHydroCensusSolveIterations = 11;
+constexpr int32_t kHydroCensusWorstResidualKg = 12;
+constexpr int32_t kHydroCensusSiphonBreaks = 13;
+constexpr int32_t kHydroCensusSealedBodies = 14;
+constexpr int32_t kHydroCensusMaxConfinedPa = 15;
+constexpr int32_t kHydroCensusApplyRounds = 16;
+constexpr int32_t kHydroCensusFields = 17;
+
+// LIQUID LAYER L1: mixture condensation's census, what
+// `SIM_DebugMixturePhaseCensus` copies. Cumulative since SIM_Initialize; a reader takes deltas.
+//   CondensedKg       species mass taken out of the mixture and handed to the game as falling
+//                     liquid (`spawnFallingLiquidInfo`)
+//   CondensedGasKJ    that mass's m c T as gas, at the cell temperature it left
+//   CondensedLiquidKJ the records' m c T as liquid, at the temperature the game will land them
+//   LatentKJ          latent heat released into the cells' shared temperature (or into the drop,
+//                     when the cell was left empty)
+//   RefusedKg         mass that would have condensed but a delivery gate refused (headless, not
+//                     visible, liquid-impermeable below, out of the liquid's range); it stays gas
+//   Drops             falling records pushed
+// NOT YET in SIM_DebugEnergyLedger: L1 books its heat here only. A gate closing energy across a
+// condensation reads these fields beside the ledger until the ledger gains a row for them.
+constexpr int32_t kMixturePhaseCensusCondensedKg = 0;
+constexpr int32_t kMixturePhaseCensusCondensedGasKJ = 1;
+constexpr int32_t kMixturePhaseCensusCondensedLiquidKJ = 2;
+constexpr int32_t kMixturePhaseCensusLatentKJ = 3;
+constexpr int32_t kMixturePhaseCensusRefusedKg = 4;
+constexpr int32_t kMixturePhaseCensusDrops = 5;
+constexpr int32_t kMixturePhaseCensusFields = 6;
+
+// HYDROSTATICS, phase H3: what `SIM_ExtHydroProbe` reports for one game cell, from the last
+// pass that covered it (the same pass `SIM_ExtCopyHydroPressure` copies).
+//   pressurePa    gauge pressure at the cell's FLOOR, g times the liquid mass resting on it
+//                 (its own included). No gas term: surface pressure is 0
+//   surfaceLevel  the segment's free-surface height in game rows: the top cell's row plus its
+//                 fill, min(m / rho, 1), so the top face of a full top cell in row 40 reads 41.0
+//   confined      1 when the segment's full top cell sits under a solid or a
+//                 liquid-impermeable cell (H1 holds it rigid; its pressure solve is H2)
+//   segmentCells  cells in the segment, its top included
+//   localPa       the TOTAL pressure at the cell's centre by `FizzLocalPressure`
+//                 (sim/effervescence.h): pooled cap gas pressure plus g times the solution above
+//                 the centre. The same helper `StepEffervescence` reads, so the two never drift
+//   capKind       `FizzCap` of the column's cap (gas, borrowed, vacuum, confined)
+// Defined in sim_ext_api.h (`OniHydroProbe`), because it is in an export's signature.
+using ExtHydroProbe = ::OniHydroProbe;
+static_assert(sizeof(ExtHydroProbe) == 24, "ExtHydroProbe layout drift");
 
 // THE SURFACE EXCHANGE. Fizzing needs the dissolved gas to beat the TOTAL
 // pressure on the liquid, which is right for a bubble -- a bubble has to push the whole
@@ -2927,8 +3492,12 @@ static_assert(sizeof(ExtPhaseDesc) == 44, "ExtPhaseDesc layout drift");
     kMessageClassParameter,  kDeliveryQueued,    kPhaseFields)                                \
   X(kSetPayloadMixing,             "kSetPayloadMixing",             kSetPayloadMixing,             \
     kMessageClassParameter,  kDeliveryQueued,    kPhasePayloadMixing)                         \
+  X(kSetMultiDiseasePolicy,        "kSetMultiDiseasePolicy",        kSetMultiDiseasePolicy,        \
+    kMessageClassParameter,  kDeliveryQueued,    kPhaseDrain)                                 \
   X(kSetDissolvedTint,             "kSetDissolvedTint",             kSetDissolvedTint,             \
     kMessageClassParameter,  kDeliveryQueued,    kPhaseProject)                               \
+  X(kSetPayloadDecay,              "kSetPayloadDecay",              kSetPayloadDecay,              \
+    kMessageClassParameter,  kDeliveryQueued,    kPhasePayloadMixing)                         \
   X(kSetEffervescence,             "kSetEffervescence",             kSetEffervescence,             \
     kMessageClassParameter,  kDeliveryQueued,    kPhaseEffervescence)                         \
   X(kSetTunable,                   "kSetTunable",                   kSetTunable,                   \
@@ -2936,13 +3505,19 @@ static_assert(sizeof(ExtPhaseDesc) == 44, "ExtPhaseDesc layout drift");
   X(kSetVisibilityState,           "kSetVisibilityState",           kSetVisibilityState,           \
     kMessageClassCheckpoint, kDeliveryImmediate, kPhaseUnpublished)                           \
   X(kSetLoadIsRestore,             "kSetLoadIsRestore",             kSetLoadIsRestore,             \
-    kMessageClassCheckpoint, kDeliveryImmediate, kPhaseUnpublished)
+    kMessageClassCheckpoint, kDeliveryImmediate, kPhaseUnpublished)                           \
+  X(kSetGasPayloadSettle,          "kSetGasPayloadSettle",          kSetGasPayloadSettle,          \
+    kMessageClassParameter,  kDeliveryQueued,    kPhasePayloadMixing)                         \
+  X(kModifyMixtureCellEnergy,      "kModifyMixtureCellEnergy",      kModifyMixtureCellEnergy,      \
+    kMessageClassOperation,  kDeliveryQueued,    kPhaseDrain)                                 \
+  X(kPromoteRoomAbsorb,            "kPromoteRoomAbsorb",            kPromoteRoomAbsorb,            \
+    kMessageClassParameter,  kDeliveryQueued,    kPhaseUnpublished)
 
 // When the message takes effect, and the only field here a caller's code shape depends on.
 enum ExtMessageDelivery : int32_t {
   // Copied onto the game thread's queue and applied by the NEXT frame's `DrainQueue`. A
   // read-back in the same tick sees the value the message replaced, not the one it sent.
-  // This is the default and 29 of the 38 ids hold it: these messages change the world, and a
+  // This is the default and 34 of the 43 ids hold it: these messages change the world, and a
   // world change that landed mid-frame would be a change the frame the game is currently
   // holding did not contain.
   kDeliveryQueued = 0,
@@ -2962,17 +3537,17 @@ enum ExtMessageDelivery : int32_t {
 // alone misleads: only the Parameter and Operation rows extend the simulation's behaviour.
 enum ExtMessageClass : int32_t {
   // Data a named phase reads while stepping -- the shape the extension contract is written
-  // around. 17 of 38.
+  // around. 19 of 42.
   kMessageClassParameter = 0,
-  // An action applied during the drain. Changes the grid once and is not read again. 3 of 38.
+  // An action applied during the drain. Changes the grid once and is not read again. 4 of 42.
   kMessageClassOperation = 1,
   // The extensible-storage plumbing itself: declare an array, write it, open a read window or
-  // an event stream. 9 of 38. These are the mechanism the Parameters are built on rather than
+  // an event stream. 9 of 42. These are the mechanism the Parameters are built on rather than
   // extensions in their own right.
   kMessageClassStore = 2,
   // NOT AN EXTENSION POINT. Restores run state a save blob cannot carry, so that a replayed
-  // run resumes identically. 9 of 38, and with the Stores the reason "38 extension points"
-  // overstates the surface: 20 of the 38 extend behaviour -- see EXTENSION-POINTS.md 6.1,
+  // run resumes identically. 9 of 42, and with the Stores the reason "40 extension points"
+  // overstates the surface: 22 of the 40 extend behaviour -- see EXTENSION-POINTS.md 6.1,
   // which asked for exactly this field rather than another paragraph.
   kMessageClassCheckpoint = 3,
 };
@@ -2997,13 +3572,13 @@ enum ExtMessageIndex : int32_t {
 // a gap would make the range and the row count disagree for a reason that is not drift, and
 // the check would have to be weakened to a `>=` that catches nothing.
 constexpr int32_t kExtMessageIdFirst = kSetCellThermalMassBonus;  // ONI1
-constexpr int32_t kExtMessageIdLast = kSetLoadIsRestore;          // ONIX
-// RESERVED IDS: "ONIR" and "ONIT" are allocated to messages that are not in this release.
-// Without this term the contiguity rule below could only be met by leaving a message OUT of the
-// list -- and a message with a handler and no row is refused as an unknown id, because the
-// dispatcher is generated from the rows (vftest: "the dissolved-tint message reaches its
-// handler"). A gap that is NAMED is a gap the assert still accounts for.
-constexpr int32_t kExtMessageReservedIds = 2;
+constexpr int32_t kExtMessageIdLast = kPromoteRoomAbsorb;        // ONI[
+// RESERVED IDS: none in this release; the range is contiguous. The term stays, at 0, for an id
+// that is allocated before its message ships. Without it the contiguity rule below could only be
+// met by leaving a message OUT of the list -- and a message with a handler and no row is refused
+// as an unknown id, because the dispatcher is generated from the rows (vftest: "the
+// dissolved-tint message reaches its handler").
+constexpr int32_t kExtMessageReservedIds = 0;
 static_assert(kExtMessageCount + kExtMessageReservedIds ==
                   kExtMessageIdLast - kExtMessageIdFirst + 1,
               "an extension message id exists with no ONI_EXT_MESSAGE_LIST row, or a row "

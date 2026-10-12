@@ -29,6 +29,8 @@
 
 #include "../../sim/buildings.h"
 #include "../../sim/fields.h"
+#include "../../sim/ignition.h"
+#include "../../sim/payload_mix.h"
 #include "../../sim/physics.h"
 #include "../../sim/projection.h"
 #include "../../sim/radiation.h"
@@ -36,6 +38,7 @@
 #include "../../sim/world.h"
 #include "goldens.h"
 #include "harness.h"
+#include "disease_blob.h"
 #include "simcheck.h"
 
 using namespace oni_sim;
@@ -194,6 +197,14 @@ struct Result {
   Samples bldheat{"StepBuildingHeatExchange"};
   Samples bldbld{"StepBuildingToBuilding"};
   Samples zeromassless{"ZeroMasslessCells"};
+  // BOTH germ sweeps under one name, which is how the DLL counts them: `StepDiseaseDiffusion`
+  // and `StepDiseasePostProcess` share the `kDisease` PROF slot (sim/simdll.cpp), the same way
+  // `StepFlow` and `StepLiquidDisplacement` share theirs. Splitting them here would publish a
+  // breakdown the profiler this harness is calibrated against does not have.
+  Samples disease{"StepDisease"};
+  // Odour. The DLL's `kPayloadMix` slot: the liquid mixing pass and the gas payload's mixing,
+  // decay and scrub. `bench` once never ran it, so it had no row and no share of the substep.
+  Samples payloadmix{"StepPayloadMixing"};
   Samples project{"Project"};
   Samples textures{"FillPropertyTextures"};
   // `--sunlight` only. The direct beam at four suns, one per frame each: overhead (which must
@@ -212,7 +223,10 @@ struct Result {
   Samples radfield{"StepRadiationField"};
   Samples rademit{"StepRadiationEmitters"};
   Samples fields{"StepFields"};
-  Samples substep{"substep (13 kernels)"};
+  // `--autoignition` only. Combustion's once-per-frame scan (sim/ignition.h), timed inside the
+  // frame total where the DLL runs it: after the last substep, before the projection.
+  Samples autoign{"StepAutoIgnitionScan"};
+  Samples substep{"substep (15 kernels)"};
   Samples frame{"frame (substeps + projection)"};
   Composition before, after;
 };
@@ -248,6 +262,71 @@ const char* g_buildings = nullptr;  // nullptr == off
 // taken over that stretch is an average of two different worlds, and the one an idle colony
 // actually runs is the second.
 int g_settle = 0;
+// ------------------------------------------------------------------------- the germs
+//
+// WITHOUT GERMS THERE IS NOTHING TO MEASURE. `World::DiseaseActive()` gates the disease
+// snapshot, the pair sweep and the growth sweep, and every world this harness has ever
+// seeded is germ-free -- `oni_bench::WorldPayload` writes 0xFF into every disease cell. So
+// a run without this flag prices the disease snapshot at zero however the policy is set:
+// the measurement must be taken on a world that HAS germs, or it reads zero and proves nothing.
+//
+// `--multi-disease` is the same switch `ext::kSetMultiDiseasePolicy` throws in the DLL.
+// `bench` links the kernels directly and drains no queue, so it sets it on the world the way
+// it registers buildings straight into the component registry -- same state, no message.
+//
+// BOTH ARE DIALS, not configurations: `CensusNonCanonical` refuses a golden for any run that
+// sets either. Nothing recorded describes a world with germs in it.
+int g_germs = 0;
+bool g_multi_disease = false;
+// THERMAL GAS: `--gas-model ideal` runs `StepGasPressure` with `GasThermalModel` 1 (the
+// pressure-driven same-element law). It moves the
+// world, so it is a dial with no recorded reference: read it by A/B against `klei` in one sitting.
+int32_t g_gas_model = 0;
+// `--germs-at measure` seeds after the settle instead of before it. Seeding first means the
+// measured ticks watch whatever 4000 ticks of diffusion, growth and death left behind --
+// 2000 seeded cells arrive at 742 and 20000 arrive at 8238, which is both a population
+// nobody asked for and the reason a 2k/20k pair cannot be read as a scaling result. Seeding
+// at tick 0 costs the germs their relaxation and buys the population being the one declared.
+bool g_germs_at_measure = false;
+// Distinct diseases per infected cell. 1 is the original: never two in the same cell AT THE
+// SEED, so the two arms start from the same world and the A/B prices the policy's OVERHEAD.
+// 2 seeds the overlap on purpose, so the arms DIVERGE from the first tick -- vanilla
+// annihilates the weaker on contact, the policy keeps both -- which is what prices the
+// BENEFIT.
+//
+// Neither setting keeps slot 1 empty, and that is worth saying because the first run to use
+// these dials assumed 1 would: with `--germs-at measure` the two lanes diffuse into each
+// other during the measured ticks, so a 1-per-cell seed still finishes at 1.05 diseases a
+// cell at 2000 and 1.21 at 20000. What a 1 buys is identical STARTING worlds, not empty
+// slots.
+int g_germs_overlap = 1;
+// `--germs-twin`: the policy-on correctness check for every germ carrier. The
+// disease table is replaced by two INERT, IDENTICAL diseases (disease_blob.h: no growth, no
+// decay, diffusion always permitted, equal strength), both seeded at 1000 germs into the same
+// `--germs N` cells, with the policy on. Every path that moves germs moves both by the same
+// rule, so at the end every cell must hold exactly as many of one as of the other. A carrier
+// that moves slot 0 and forgets slots 1..7 -- the twelve master grew while the policy was on
+// its own branch -- leaves the twin behind and the cell disagrees. Fails the run (exit 1).
+bool g_germs_twin = false;
+
+// ------------------------------------------------------------------------- the odour
+//
+// `--odour N`: odour. N gas cells each given 10 units in all three channels of
+// `sim.odour`, AT TICK 0 and never before the settle -- the default half-lives would have
+// decayed a pre-settle seed to about a millionth over 4000 ticks, and the row would price a
+// field that was no longer there. Deliberately NOT a non-canonical dial: odour writes no array
+// vanilla has, so an odour run must reproduce every golden digest of the clean run exactly, and
+// a digest that moves under `--odour` is a hook that touched a vanilla field.
+int g_odour = 0;
+
+// `--autoignition <mode>`: combustion. `off` (the default) never subscribes,
+// so the scan's gate is closed and costs two compares a frame -- every golden is the clean
+// run's. `real` describes what OniFramework would (methane and hydrogen fuels at 573.15 K,
+// oxygen the oxidiser) and subscribes, which on a corpus with no hot fuel prices the bare scan.
+// `stress` makes EVERY gas a fuel at 1 K with no minimum, so every gas cell beside oxygen (and
+// oxygen beside oxygen) emits: the upper bound, up to the stream's per-frame byte cap. The scan
+// writes no cell, so all three modes are canonical and the goldens must still pass.
+int g_autoignition = 0;  // 0 off, 1 real, 2 stress
 std::vector<SeedBuilding> g_building_pool;
 bool g_sunlight = false;
 int g_verify_fails = 0;
@@ -445,6 +524,15 @@ const char* CensusNonCanonical(const char* regions, int width, int height, int t
   if (g_radiation_on && g_radiation != kCanonicalRadiation) {
     return "a non-default emitter population";
   }
+  // No canonical germ population and no canonical policy, unlike every dial above, which
+  // each have one. Germs move the world -- they ride the gas sweep -- so a germ run shares
+  // no key with a clean one, and there is no recorded reference for either arm. Both are
+  // read by A/B against each other in one sitting, which is what makes them dials.
+  if (g_germs > 0) return "a germ population";
+  if (g_multi_disease) return "the multi-disease policy";
+  if (g_gas_model != 0) return "the ideal-gas pressure model";
+  if (g_germs_at_measure) return "germs seeded after the settle";
+  if (g_germs_overlap != 1) return "more than one disease per cell";
   return nullptr;
 }
 
@@ -669,7 +757,7 @@ void WriteRunJson(const char* path, const char* label, const SeedWorld& seed,
   // milliseconds look.
   const Samples* all[] = {&r.conduction, &r.state,    &r.sublimation, &r.pressure,
                           &r.displace,   &r.flow,     &r.liqdisp,     &r.bldheat,
-                          &r.bldbld,     &r.zeromassless,
+                          &r.bldbld,     &r.zeromassless, &r.disease,   &r.payloadmix,
                           &r.radfield,   &r.rademit,  &r.fields,
                           &r.project,    &r.textures, &r.substep,
                           &r.frame};
@@ -972,15 +1060,185 @@ void RegisterEmitters(World* world, RadiationState* rad, int count) {
   }
 }
 
+// ------------------------------------------------------------------- the germs
+//
+// A deterministic lattice of infected cells, on the same principle as `RegisterEmitters`:
+// the population is a count, the placement is a pure function of the grid, and two runs at
+// the same count infect the same cells in the same order.
+//
+// Seeded through `AddDiseaseToCell`, the same function the DLL's disease handlers call, so
+// an infected cell holds what the game would have put there -- and under the policy it goes
+// down the multi-slot path for free, because the dispatch is inside that function.
+//
+// ONLY CELLS THAT HAVE MASS. Vacuum carries no germs in a real world and `StepGasPressure`
+// moves none out of one, so seeding vacuum would buy snapshot bytes no kernel ever reads and
+// flatter whichever arm copies more of them.
+//
+// ONE DISEASE PER CELL, TWO INDICES ACROSS THE GRID. Alternating the index makes
+// `DiseaseDiffusionScale` look something up rather than hit one entry every time. Never two
+// in the same cell, and that is the load-bearing half: a seeded overlap is resolved
+// differently by the two arms -- vanilla annihilates the weaker on contact, the policy keeps
+// both -- so the arms would start from different germ populations and the A/B would be
+// comparing two worlds rather than one world under two policies.
+// Cells holding at least one disease, slots occupied, and total germ count -- summed over
+// every slot, so it reads the whole cell rather than the facade. `DiseaseIdx` and `Disease()`
+// ARE slot 0: the policy's first slot is the four legacy arrays, which is what makes every
+// vanilla reader work unchanged, so slot 0 is read through them and slots 1..n through
+// `DiseaseSlot`.
+struct GermCensus {
+  size_t cells = 0, slots = 0;
+  long long total = 0;
+};
+
+GermCensus CountGerms(const World& w) {
+  GermCensus g;
+  const int slots = w.DiseaseSlotCount();
+  for (const CellWalk cw : w.GameCells()) {
+    bool any = false;
+    if (w.DiseaseIdx(cw.padded) != 0xFF) {
+      any = true;
+      ++g.slots;
+      g.total += w.Disease()[cw.padded].count;
+    }
+    for (int s = 1; s < slots; ++s) {
+      const DiseaseSlotEntry& e = w.DiseaseSlot(cw.padded, s);
+      if (e.idx == 0xFF) continue;
+      any = true;
+      ++g.slots;
+      g.total += e.count;
+    }
+    if (any) ++g.cells;
+  }
+  return g;
+}
+
+// Every gas-carrying cell on a stride, 10 units in each channel, written through the registry
+// exactly as `kAddCellPropertyAmount` writes -- which is what raises the gate. Returns the cells.
+size_t SeedOdour(World* world, const ElementTable& elements, int count) {
+  const int32_t prop = world->OdourProperty();
+  if (count <= 0 || prop < 0) return 0;
+  size_t candidates = 0;
+  for (const CellWalk cw : world->GameCells()) {
+    if (GasCarrierMass(*world, elements, cw.padded) > 0.0f) ++candidates;
+  }
+  if (candidates == 0) return 0;
+  const size_t wanted =
+      static_cast<size_t>(count) < candidates ? static_cast<size_t>(count) : candidates;
+  const size_t stride = candidates / wanted;
+  const float amount = 10.0f;
+  uint32_t bits = 0;
+  memcpy(&bits, &amount, sizeof(bits));
+  size_t seen = 0, placed = 0;
+  for (const CellWalk cw : world->GameCells()) {
+    if (!(GasCarrierMass(*world, elements, cw.padded) > 0.0f)) continue;
+    if (seen++ % stride == 0 && placed < wanted) {
+      for (int32_t k = 0; k < ext::kOdourLanes; ++k) {
+        world->ExtCells().Write(prop, cw.padded, k, bits);
+      }
+      ++placed;
+    }
+  }
+  return placed;
+}
+
+// Total odour on the grid and the cells holding any, per the census lines below.
+struct OdourCensus {
+  size_t cells = 0;
+  double total = 0.0;
+};
+
+OdourCensus CountOdour(const World& w) {
+  OdourCensus o;
+  const float* f = w.ExtCells().F32(w.OdourProperty());
+  if (f == nullptr) return o;
+  for (const CellWalk cw : w.GameCells()) {
+    bool any = false;
+    for (int32_t k = 0; k < ext::kOdourLanes; ++k) {
+      const float v = f[cw.padded * ext::kOdourLanes + static_cast<size_t>(k)];
+      if (v != 0.0f) any = true;
+      o.total += v;
+    }
+    if (any) ++o.cells;
+  }
+  return o;
+}
+
+size_t SeedGerms(World* world, const DiseaseTable& diseases, int count, int overlap) {
+  if (count <= 0 || diseases.Count() <= 0) return 0;
+  const std::vector<PhaseEntry>& cells = world->Phases();
+  size_t candidates = 0;
+  for (const CellWalk cw : world->GameCells()) {
+    if (cells[cw.padded].mass > 0.0f) ++candidates;
+  }
+  if (candidates == 0) return 0;
+  const size_t wanted = static_cast<size_t>(count) < candidates
+                            ? static_cast<size_t>(count)
+                            : candidates;
+  const size_t stride = candidates / wanted;
+  size_t seen = 0, placed = 0;
+  for (const CellWalk cw : world->GameCells()) {
+    if (cells[cw.padded].mass <= 0.0f) continue;
+    if (seen++ % stride == 0 && placed < wanted) {
+      // Two lanes, because that is what the alternating original used and what
+      // `DiseaseDiffusionScale` needs to have to look anything up. `overlap` is clamped to
+      // them, so a table with one disease in it seeds one whatever was asked for.
+      const int lanes = diseases.Count() > 1 ? 2 : 1;
+      const int n = overlap < lanes ? overlap : lanes;
+      for (int k = 0; k < n; ++k) {
+        // n == 1 reproduces the original exactly: alternate the lane BETWEEN cells. n > 1
+        // puts every lane in EVERY chosen cell instead, which is the overlap.
+        const uint8_t idx =
+            n == 1 ? static_cast<uint8_t>(placed % 2 == 0 ? 0 : (diseases.Count() > 1 ? 1 : 0))
+                   : static_cast<uint8_t>(k);
+        AddDiseaseToCell(world, diseases, cw.padded, idx, 1000);
+      }
+      ++placed;
+    }
+  }
+  return placed;
+}
+
 void RunScenario(const char* label, const char* scenario_key, const SeedWorld& seed,
                  const Tables& tables, const char* region_mode, int ticks, float dt) {
   ElementTable elements;
   DiseaseTable diseases;
+  int32_t element_count = 0;
+  if (tables.elements.size() >= 4) memcpy(&element_count, tables.elements.data(), 4);
+  const std::vector<uint8_t> twin_blob =
+      g_germs_twin ? MakeDiseaseBlob({2.0f, 1.0f}, element_count) : std::vector<uint8_t>{};
+  const std::vector<uint8_t>& disease_blob = g_germs_twin ? twin_blob : tables.diseases;
   if (!elements.Load(tables.elements.data(), tables.elements.size()) ||
-      !diseases.Load(tables.diseases.data(), tables.diseases.size())) {
+      !diseases.Load(disease_blob.data(), disease_blob.size())) {
     printf("failed to load tables\n");
     return;
   }
+
+  // Combustion: describe the table as the mode says, and subscribe the stream (below).
+  if (g_autoignition != 0) {
+    ext::ElementAttributeRegistry& reg = elements.MutableAttributes();
+    if (g_autoignition == 1) {
+      reg.WriteF32(elements.AutoIgnitionKAttribute(), oni_bench::SdbmLower("Methane"),
+                   573.15f);
+      reg.WriteF32(elements.AutoIgnitionKAttribute(), oni_bench::kHydrogen, 573.15f);
+    } else {
+      for (int32_t i = 0; i < elements.Count(); ++i) {
+        const uint16_t e = static_cast<uint16_t>(i);
+        if (elements.Phase(e) == kStateGas) {
+          reg.WriteF32(elements.AutoIgnitionKAttribute(), elements.At(e).id, 1.0f);
+        }
+      }
+    }
+    reg.WriteF32(elements.OxidiserAttribute(), oni_bench::kOxygen, 1.0f);
+  }
+  ext::EventStreamRegistry ign_events;
+  std::string ign_error;
+  const int32_t ign_stream = ign_events.Register(
+      ext::kStreamAutoIgnition, static_cast<int32_t>(sizeof(ext::AutoIgnitionCandidate)),
+      &ign_error);
+  if (g_autoignition != 0) ign_events.Subscribe(ign_stream, true);
+  AutoIgnitionCache ign_cache;
+  size_t ign_records = 0, ign_frames = 0;
+  int32_t ign_dropped = 0;
 
   World world;
   // BEFORE the world is allocated, because `InitializeFromCells` closes extension
@@ -995,6 +1253,18 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
   }
   const std::vector<int32_t> region = Regions(region_mode, seed.width, seed.height);
   world.SetActiveRegions(region.data(), region.size() / 4);
+
+  // The policy BEFORE the germs, because `SetMultiDisease` sizes the slot array off the
+  // padded grid and `AddDiseaseToCell` dispatches on the flag -- reversed, the seed would
+  // take the vanilla path and the slots it filled would be the wrong ones. Both after
+  // `InitializeFromCells`, which is what allocates the grid they are sized against.
+  if (g_multi_disease) world.SetMultiDisease(true);
+  // `--germs-at measure` defers both of these into the tick loop at tick 0; see there.
+  size_t germs_placed =
+      g_germs_at_measure ? 0 : SeedGerms(&world, diseases, g_germs, g_germs_overlap);
+  GermCensus germs_seeded = g_germs_at_measure ? GermCensus{} : CountGerms(world);
+  size_t odour_placed = 0;
+  OdourCensus odour_seeded;
   // `--sunlight` declares one world covering the grid, which is what a real game sends and
   // what switches the sunlight texture on. Without it `ComputeSunlight` returns on its first
   // line, so the texture number here would not include a pass the live game always pays for.
@@ -1075,8 +1345,8 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
 
   for (Samples* b : {&r.conduction, &r.state, &r.sublimation, &r.pressure, &r.displace,
                      &r.flow, &r.liqdisp, &r.bldheat, &r.bldbld, &r.zeromassless,
-                     &r.project, &r.textures, &r.beam90, &r.beam60, &r.beam30, &r.beam15,
-                     &r.radfield, &r.rademit, &r.fields, &r.substep, &r.frame}) {
+                     &r.disease, &r.payloadmix, &r.project, &r.textures, &r.beam90, &r.beam60, &r.beam30, &r.beam15,
+                     &r.radfield, &r.rademit, &r.fields, &r.autoign, &r.substep, &r.frame}) {
     b->Reserve(static_cast<size_t>(ticks) * 4 + 8);
   }
   // Warm-up is not skipped here -- the FIRST tick legitimately allocates every scratch buffer
@@ -1100,6 +1370,18 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
   for (int tick = -g_settle; tick < ticks; ++tick) {
     const bool measuring = tick >= 0;
     if (tick == 0) {
+      // `--germs-at measure`. BEFORE `census::Reset` and before `Describe`, so the census
+      // describes the measured ticks and the settled-state line describes the world those
+      // ticks actually start from -- which, in this mode, is a world that has just been
+      // infected.
+      if (g_germs_at_measure) {
+        germs_placed = SeedGerms(&world, diseases, g_germs, g_germs_overlap);
+        germs_seeded = CountGerms(world);
+      }
+      if (g_odour > 0) {
+        odour_placed = SeedOdour(&world, elements, g_odour);
+        odour_seeded = CountOdour(world);
+      }
       // Zeroed HERE and not before the loop. Seeding the world and declaring the regions
       // both announce cell changes, and so does every settle tick; a scenario's census must
       // describe the ticks it reports and nothing else.
@@ -1115,6 +1397,15 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
       // hundred times what it costs. This is the first line of the frame for the same
       // reason it is there.
       world.ClearFlow();
+      // `SimData::UpdateData` answers this once at the top of the frame and the substeps
+      // read the cached flag (sim/simdll.cpp, `RefreshDiseaseActive`). `bench` never called
+      // it, so `disease_active_` sat at its `false` initialiser for every run this harness
+      // has ever taken -- which was harmless while no world had germs and is exactly the
+      // thing being switched on here.
+      world.RefreshDiseaseActive();
+      world.RefreshDiseaseSlotsUsed();
+      // Odour's latch recount, on the DLL's frame edge beside the line above.
+      world.RecountGasPayload();
       const int substeps = SubstepsForFrame(dt, &carry);
       for (int s = 0; s < substeps; ++s) {
         // Same order as `StepPhysics`: gas pressure before liquid flow, and post-process
@@ -1138,7 +1429,7 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
         // world — so `Project` would still verify clean while being timed against a bound
         // narrower than the one the DLL uses.
         double c = 0.0, t = 0.0, g = 0.0, d = 0.0, f = 0.0, l = 0.0, u = 0.0;
-        double bh = 0.0, bb = 0.0, z = 0.0, rf = 0.0, re = 0.0, fd = 0.0;
+        double bh = 0.0, bb = 0.0, z = 0.0, rf = 0.0, re = 0.0, fd = 0.0, dg = 0.0, pm = 0.0;
         for (size_t ri = 0; ri < world.RegionCount(); ++ri) {
           const World::PaddedRect& pr = world.PaddedRegionInclusive(ri);
           world.MarkProjectDirtyRect(pr.x0, pr.y0, pr.x1, pr.y1);
@@ -1160,6 +1451,24 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
             StepLiquidDisplacement(&world, elements, pressure_dir, rotation, ri, nullptr, &diseases);
             world.SnapshotFlowElements();
           });
+          // Where the DLL puts it: after both liquid sweeps, before the germ pair sweep.
+          // Unconditional, fields-style -- with no payload in the world it returns on its gate.
+          pm += TimeIt([&] { StepPayloadMixing(&world, elements, ri); });
+          // THE TWO GERM SWEEPS `bench` NEVER CALLED, the fourth omission of this shape
+          // after `ZeroMasslessCells`, the radiation phases and the field solver. The DLL
+          // runs the pair sweep here -- after `UpdateLiquid` and before `PostProcessCell` --
+          // and it reads the snapshot `StepFlow`
+          // took, so it has to stay downstream of it. The growth sweep is last in the region
+          // loop, below `ZeroMasslessCells`, and both are behind `DiseaseActive()` exactly as
+          // the DLL gates them.
+          //
+          // Gated rather than unconditional, unlike the buildings and the fields, because the
+          // gate is not a cheap early return here: it is the whole reason a germ-free world
+          // pays nothing, and it is `World::RefreshDiseaseActive` that answers it. A germ-free
+          // run therefore reports 0.000 in this bucket, which is a measurement of the gate.
+          if (world.DiseaseActive()) {
+            dg += TimeIt([&] { StepDiseaseDiffusion(&world, elements, diseases, ri); });
+          }
           // `SimData::UpdateComponents` sits between the liquid section and
           // `PostProcessCell` in `UpdateData` (sim/simdll.cpp, kBuildingHeat at 2476), and
           // both building kernels live inside it. They go in the same place here or the
@@ -1211,6 +1520,14 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
           // almost never does anything, which is the shape of cost this project is trying to
           // price.
           z += TimeIt([&] { ZeroMasslessCells(&world, elements); });
+          // `Disease::PostProcess` is the last call inside `UpdateData`'s
+          // region loop, so the growth sweep sees a cell at the temperature and mass the
+          // whole substep left it at.
+          if (world.DiseaseActive()) {
+            dg += TimeIt([&] {
+              StepDiseasePostProcess(&world, elements, diseases, world.RadiationEnabled(), ri);
+            });
+          }
         }
         if (measuring) {
           r.conduction.Add(c);
@@ -1226,11 +1543,29 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
           r.radfield.Add(rf);
           r.rademit.Add(re);
           r.fields.Add(fd);
-          r.substep.Add(c + t + g + d + u + f + l + bh + bb + z + rf + re + fd);
+          r.disease.Add(dg);
+          r.payloadmix.Add(pm);
+          r.substep.Add(c + t + g + d + u + f + l + bh + bb + z + rf + re + fd + dg + pm);
           ++substeps_run;
         }
         ++rotation;
         ores.clear();
+      }
+      // Combustion, where simdll.cpp runs it. Through the DLL's own gate, so `off` times the
+      // closed gate. bench runs one substep per tick, hence `1`.
+      {
+        ign_events.ClearFrame();
+        int32_t emitted = 0;
+        const double ai = TimeIt([&] {
+          emitted = MaybeStepAutoIgnition(1, world, elements, &ign_cache, &ign_events,
+                                          ign_stream);
+        });
+        if (measuring) {
+          r.autoign.Add(ai);
+          if (emitted > 0) ign_records += static_cast<size_t>(emitted);
+          ign_dropped += ign_events.Dropped(ign_stream);
+          ++ign_frames;
+        }
       }
       if (g_verify && measuring) {
         // A cell whose element and mass never move but whose impermeable bit does is the
@@ -1382,6 +1717,37 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
            "   <- the state the %d measured ticks start from, after %d untimed ones\n",
            settled.solid, settled.liquid, settled.gas, settled.vacuum, ticks, g_settle);
   }
+  // The germ population, printed whenever there is one, for the reason the building count
+  // below is printed whatever the setting: a disease row is meaningless without the
+  // population that produced it, and the policy changes what the row costs rather than what
+  // it does.
+  if (g_germs > 0) {
+    const GermCensus after = CountGerms(world);
+    printf("  germs        %zu cells infected of %d asked  policy=%s  (%d slots a cell)"
+           "  seeded %s  %d disease(s) a cell\n",
+           germs_placed, g_germs, g_multi_disease ? "multi" : "vanilla",
+           world.DiseaseSlotCount(),
+           g_germs_at_measure ? "at tick 0" : "before the settle", g_germs_overlap);
+    // SEEDED -> FINISHED, on the same principle as the composition line above it, and the
+    // one number in this report the two policies are expected to DISAGREE on. Vanilla
+    // annihilates all but the strongest when two diseases meet; the policy keeps both until
+    // a cell overflows. A germ total that fell under one arm and held under the other is the
+    // feature working, not a fault -- and a total that fell under BOTH by the same amount is
+    // the growth sweep's own deaths, which neither policy changes.
+    printf("  germs        seeded %zu cells / %zu slots / %lld germs  ->  finished %zu cells"
+           " / %zu slots / %lld germs\n",
+           germs_seeded.cells, germs_seeded.slots, germs_seeded.total,
+           after.cells, after.slots, after.total);
+  }
+  // The odour census, on the germs' seeded -> finished principle. Decay is the only thing that
+  // should take any away: every mover conserves, and the scrub removes only what gas that left
+  // the grid had carried.
+  if (g_odour > 0) {
+    const OdourCensus after = CountOdour(world);
+    printf("  odour        seeded %zu cells of %d asked / %.3f units  ->  finished %zu cells"
+           " / %.3f units\n",
+           odour_placed, g_odour, odour_seeded.total, after.cells, after.total);
+  }
   // Printed whatever the setting, including "none": a table with two building rows in it
   // and no statement of how many buildings produced them is the shape of number that gets
   // quoted out of context later.
@@ -1491,6 +1857,23 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
   row(r.bldheat, true);
   row(r.bldbld, true);
   row(r.zeromassless, true);
+  // Only when there are germs, on the same rule as the radiation and field rows below: with
+  // no germs this bucket is `DiseaseActive()` answering false twice a substep, and printing
+  // "0.000" for it would read as a measurement of the sweeps rather than of the gate. It is
+  // summed into the substep whatever the flag says, which is where the gate's price is.
+  if (g_germs > 0) row(r.disease, true);
+  // On the same rule: without odour the gas half is its gate, and without dissolved gas so is
+  // the liquid half, so a "0.000" here would read as a measurement of a pass that did not run.
+  if (g_odour > 0) row(r.payloadmix, true);
+  // Frame-level, like the projection rows: the scan runs once a frame, after the substeps.
+  if (g_autoignition != 0) {
+    row(r.autoign, true);
+    printf("  autoignition %s: %.1f records/frame over %zu frames, %d dropped at the cap\n",
+           g_autoignition == 1 ? "real" : "stress",
+           ign_frames > 0 ? static_cast<double>(ign_records) / static_cast<double>(ign_frames)
+                          : 0.0,
+           ign_frames, ign_dropped);
+  }
   // Only when they ran. A zero row is not the same statement as an absent one: the gated
   // call really does cost about nothing, and printing "0.000" for a phase no world in this
   // run had switched on would read as a measurement of the phase rather than of the gate.
@@ -1595,6 +1978,38 @@ void RunScenario(const char* label, const char* scenario_key, const SeedWorld& s
                          "ComputeSunBeam; this key says it changed at all.")) {
     ++g_golden_fails;
   }
+  if (g_germs_twin) {
+    // Per disease, per cell, across every slot.
+    size_t cells_with = 0, differ = 0;
+    int64_t total[2] = {0, 0};
+    for (const CellWalk cw : world.GameCells()) {
+      int64_t n[2] = {0, 0};
+      for (int sl = 0; sl < world.DiseaseSlotCount(); ++sl) {
+        const uint8_t idx = SlotIdx(world, cw.padded, sl);
+        if (idx == 0xFF) break;
+        if (idx < 2) n[idx] += SlotCount(world, cw.padded, sl);
+      }
+      total[0] += n[0];
+      total[1] += n[1];
+      if (n[0] != 0 || n[1] != 0) ++cells_with;
+      if (n[0] != n[1]) {
+        if (differ < 5) {
+          printf("    twin: cell %zu holds %lld of D0 and %lld of D1\n", cw.game,
+                 static_cast<long long>(n[0]), static_cast<long long>(n[1]));
+        }
+        ++differ;
+      }
+    }
+    printf("\n  germs-twin: %zu cells infected, %zu where the twins differ; totals D0 %lld, "
+           "D1 %lld\n", cells_with, differ, static_cast<long long>(total[0]),
+           static_cast<long long>(total[1]));
+    if (differ > 0 || total[0] != total[1] || cells_with == 0) {
+      printf("  FAIL: germs-twin -- a germ carrier moved one disease and not its twin\n");
+      ++g_golden_fails;
+    } else {
+      printf("  PASS: germs-twin -- every carrier moved both diseases alike\n");
+    }
+  }
   const simcheck::Counts check = SimCheckCounts(world, elements);
   printf("\n  Klei's SimCheckErrorMap, over the world this run left behind:\n");
   check.Print("simcheck");
@@ -1680,6 +2095,11 @@ int main(int argc, char** argv) {
   const char* settle_arg = "0";
   const char* fields_arg = "off";
   const char* radiation_arg = nullptr;
+  const char* germs_arg = nullptr;
+  const char* germs_at_arg = nullptr;
+  const char* germs_overlap_arg = nullptr;
+  const char* odour_arg = nullptr;
+  const char* autoignition_arg = nullptr;
   int width = 256, height = 384, ticks = 50;
   float dt = 0.2f;
   for (int i = 1; i < argc; ++i) {
@@ -1701,12 +2121,58 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--fields") && i + 1 < argc) fields_arg = argv[++i];
     else if (!strcmp(argv[i], "--radiation") && i + 1 < argc) radiation_arg = argv[++i];
     else if (!strcmp(argv[i], "--settle") && i + 1 < argc) settle_arg = argv[++i];
+    else if (!strcmp(argv[i], "--germs") && i + 1 < argc) germs_arg = argv[++i];
+    else if (!strcmp(argv[i], "--germs-at") && i + 1 < argc) germs_at_arg = argv[++i];
+    else if (!strcmp(argv[i], "--germs-overlap") && i + 1 < argc)
+      germs_overlap_arg = argv[++i];
+    else if (!strcmp(argv[i], "--multi-disease")) g_multi_disease = true;
+    else if (!strcmp(argv[i], "--germs-twin")) {
+      g_germs_twin = true;
+      g_multi_disease = true;
+      g_germs_overlap = 2;
+    }
+    else if (!strcmp(argv[i], "--odour") && i + 1 < argc) odour_arg = argv[++i];
+    else if (!strcmp(argv[i], "--autoignition") && i + 1 < argc) autoignition_arg = argv[++i];
+    else if (!strcmp(argv[i], "--gas-model") && i + 1 < argc) {
+      const char* m = argv[++i];
+      if (!strcmp(m, "klei")) {
+        g_gas_model = 0;
+      } else if (!strcmp(m, "ideal")) {
+        g_gas_model = 1;
+      } else {
+        printf("--gas-model takes klei or ideal, not '%s'\n", m);
+        return 1;
+      }
+    }
   }
+  g_tunables.gas_thermal_model = g_gas_model;
   if (!corpus) {
     printf("usage: bench.exe --corpus <corpus.bin> [--scenario asteroid|granite|all]\n"
            "       [--width W --height H] [--ticks N] [--dt SECONDS]\n"
            "       [--regions full|clamped|quarter|cluster:N] [--verify]\n"
            "       [--buildings off|corpus|N]  register a building population (default off)\n"
+           "       [--germs N]                seed N infected cells (default 0 = none)\n"
+           "       [--germs-at settle|measure] seed before the settle (default) or at tick\n"
+           "                                0. Before it, the measured ticks see whatever\n"
+           "                                4000 ticks of diffusion left behind, which is\n"
+           "                                not the population that was asked for\n"
+           "       [--germs-overlap N]      distinct diseases per infected cell (default 1,\n"
+           "                                clamped to 2). 1 keeps the two arms on the same\n"
+           "                                world and prices the policy's overhead; 2 seeds\n"
+           "                                the overlap the policy exists for, so the arms\n"
+           "                                diverge and the germ census shows what it buys\n"
+           "       [--multi-disease]          ext::kSetMultiDiseasePolicy on; needs --germs\n"
+           "       [--gas-model klei|ideal]   GasThermalModel 0 (default) or 1: the gas\n"
+           "                                  pressure sweep driven by m*T, not mass\n"
+           "       [--germs-twin]             two identical inert diseases in the same cells,\n"
+           "                                  policy on; fails unless every cell holds as\n"
+           "                                  many of each at the end (needs --germs)\n"
+           "       [--odour N]                give N gas cells odour in all three channels at\n"
+           "                                tick 0 (default 0 = none). Canonical: the goldens\n"
+           "                                still apply, and must still pass\n"
+           "       [--autoignition <mode>]  off|real|stress (default off): the combustion\n"
+           "                                scan subscribed, real thresholds or every gas a\n"
+           "                                fuel at 1 K. Canonical: the goldens still apply\n"
            "       [--fields <mode>]        off|idle|decay|point|beam|element|all (default\n"
            "                                off): one extension property per rule, each with\n"
            "                                a field on it\n"
@@ -1767,6 +2233,72 @@ int main(int argc, char** argv) {
       return 2;
     }
     g_settle = atoi(settle_arg);
+  }
+
+  // `--germs`: refused the same way, and for the reason `--buildings` states -- `atoi`
+  // answers 0 for "lots" as readily as for "0", and a run that asked for a germ population
+  // and silently got none would price the policy at zero and look like a result.
+  if (germs_arg != nullptr) {
+    const char* p = germs_arg;
+    for (; *p; ++p) {
+      if (*p < '0' || *p > '9') break;
+    }
+    if (p == germs_arg || *p != '\0') {
+      printf("--germs takes a non-negative cell count -- not \"%s\"\n", germs_arg);
+      return 2;
+    }
+    g_germs = atoi(germs_arg);
+  }
+  // `--odour`, refused the same way and for the same reason.
+  if (odour_arg != nullptr) {
+    const char* p = odour_arg;
+    for (; *p; ++p) {
+      if (*p < '0' || *p > '9') break;
+    }
+    if (p == odour_arg || *p != '\0') {
+      printf("--odour takes a non-negative cell count -- not \"%s\"\n", odour_arg);
+      return 2;
+    }
+    g_odour = atoi(odour_arg);
+  }
+  if (autoignition_arg != nullptr) {
+    if (!strcmp(autoignition_arg, "off")) g_autoignition = 0;
+    else if (!strcmp(autoignition_arg, "real")) g_autoignition = 1;
+    else if (!strcmp(autoignition_arg, "stress")) g_autoignition = 2;
+    else {
+      printf("--autoignition takes off|real|stress -- not \"%s\"\n", autoignition_arg);
+      return 2;
+    }
+  }
+  // Both refused rather than defaulted, on the rule `--germs` states above: a dial that
+  // silently did nothing would leave a run describing a question it never asked.
+  if (germs_at_arg != nullptr) {
+    if (!strcmp(germs_at_arg, "settle")) g_germs_at_measure = false;
+    else if (!strcmp(germs_at_arg, "measure")) g_germs_at_measure = true;
+    else {
+      printf("--germs-at takes settle or measure -- not \"%s\"\n", germs_at_arg);
+      return 2;
+    }
+  }
+  if (germs_overlap_arg != nullptr) {
+    const char* p = germs_overlap_arg;
+    for (; *p; ++p) {
+      if (*p < '0' || *p > '9') break;
+    }
+    if (p == germs_overlap_arg || *p != '\0' || atoi(germs_overlap_arg) < 1) {
+      printf("--germs-overlap takes a count of at least 1 -- not \"%s\"\n",
+             germs_overlap_arg);
+      return 2;
+    }
+    g_germs_overlap = atoi(germs_overlap_arg);
+  }
+  // A policy with nothing to apply to. Refused rather than run, because the run would
+  // succeed, print a full table, and describe the cost of eight slots over a world where
+  // `DiseaseActive()` is false and not one of them is ever read.
+  if (g_multi_disease && g_germs <= 0) {
+    printf("--multi-disease needs --germs: without germs `DiseaseActive()` is false and the"
+           " policy costs nothing measurable\n");
+    return 2;
   }
 
   // `--fields`: a misspelled mode is refused rather than silently read as `off`. The whole

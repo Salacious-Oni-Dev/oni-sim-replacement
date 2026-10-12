@@ -20,6 +20,7 @@
 
 #include "../../abi/gas_mixture_abi.h"
 #include "../../abi/sim_abi_ext.h"
+#include "disease_blob.h"
 #include "goldens.h"
 #include "simhost.h"
 
@@ -142,6 +143,7 @@ constexpr int kMassLedgerFields = 17;
 uint16_t (*sim_gas_dominant_element)(int32_t, float*) = nullptr;
 int32_t (*sim_debug_room_owned)(int32_t) = nullptr;
 int32_t (*sim_room_id)(int32_t) = nullptr;
+int32_t (*sim_promote_room_with_gas)(int32_t, float*) = nullptr;
 int32_t (*sim_room_aggregate)(int32_t, OniRoomAggregate*) = nullptr;
 int32_t (*sim_ext_property_index)(const char*) = nullptr;
 int32_t (*sim_ext_read_cell_property)(int32_t, int32_t, int32_t, uint32_t*) = nullptr;
@@ -154,6 +156,9 @@ int32_t (*sim_ext_property_describe)(int32_t, ext::ExtCellPropertyDesc*) = nullp
 int32_t (*sim_ext_stream_index)(const char*) = nullptr;
 const ext::ExtPublishedStream* (*sim_ext_events)(const GameDataUpdate*, int32_t*) = nullptr;
 int32_t (*sim_ext_stream_count)() = nullptr;
+// ext::kSetMultiDiseasePolicy -- the two reads.
+int32_t (*sim_ext_multi_disease_slots)() = nullptr;
+int32_t (*sim_ext_read_cell_diseases)(int32_t, ext::ExtCellDisease*, int32_t) = nullptr;
 int32_t (*sim_ext_stream_describe)(int32_t, ext::ExtEventStreamDesc*) = nullptr;
 int32_t (*sim_ext_phase_count)() = nullptr;
 int32_t (*sim_ext_phase_describe)(int32_t, ext::ExtPhaseDesc*) = nullptr;
@@ -188,6 +193,7 @@ int32_t (*sim_ext_attr_keys)(int32_t, int32_t*, int32_t) = nullptr;
 int32_t (*sim_gas_mass_batch_query)(const int32_t*, int32_t, uint8_t*, uint16_t*,
                                      float*) = nullptr;
 float (*sim_gas_pressure)(int32_t) = nullptr;
+float (*sim_gas_temperature)(int32_t) = nullptr;
 float (*sim_compute_gas_pressure)(const uint16_t*, const float*, int32_t, float,
                                    float) = nullptr;
 float (*sim_calculate_combined_temperature)(float, float, float, float) = nullptr;
@@ -560,6 +566,396 @@ bool Resolve(const Tables& t, int32_t hash, const char* name, uint16_t* out) {
   return true;
 }
 
+// Sets an int32 row of sim/tunables.def by name through ext::kSetTunable. True when the sim
+// applied it. The table is the DLL's and survives sim_shutdown/InitSim, so a section that
+// changes a row sets it back before it ends.
+bool SetTunableInt(const char* name, int32_t value) {
+  auto index =
+      reinterpret_cast<int32_t (*)(const char*)>(GetProcAddress(g_sim, "SIM_ExtTunableIndex"));
+  if (index == nullptr) return false;
+  const int32_t id = index(name);
+  if (id < 0) return false;
+  ext::SetTunableMessage m{id, 0, static_cast<uint64_t>(static_cast<uint32_t>(value))};
+  const void* r = sim_handle_message(ext::kSetTunable, static_cast<int>(sizeof(m)),
+                                     reinterpret_cast<const uint8_t*>(&m));
+  return r != nullptr && *static_cast<const int32_t*>(r) == 0;
+}
+
+// The same, for a float row: the message carries the value's bit pattern.
+bool SetTunableFloat(const char* name, float value) {
+  auto index =
+      reinterpret_cast<int32_t (*)(const char*)>(GetProcAddress(g_sim, "SIM_ExtTunableIndex"));
+  if (index == nullptr) return false;
+  const int32_t id = index(name);
+  if (id < 0) return false;
+  uint32_t bits = 0;
+  memcpy(&bits, &value, sizeof(bits));
+  ext::SetTunableMessage m{id, 0, static_cast<uint64_t>(bits)};
+  const void* r = sim_handle_message(ext::kSetTunable, static_cast<int>(sizeof(m)),
+                                     reinterpret_cast<const uint8_t*>(&m));
+  return r != nullptr && *static_cast<const int32_t*>(r) == 0;
+}
+
+// THE HEATER SWEEP (`--heater-sweep`, for tuning the room stir). Not
+// a test: it asserts nothing, counts no arm and leaves vftest.checks alone, and it runs INSTEAD
+// of the suite. It measures what a live campfire test could not separate: how far a fire's
+// plume stands above its room, against the stir rate k and the spread of the heat.
+//
+// The model is a live campfire's fed phase reduced to heat: a 17x9 promoted room of O2 at the
+// live room's density (0.08 kg/cell, 293 K) inside Granite (MixtureConduction on, as live), and a
+// 32 kW source -- the fed phase's ~4,740 kJ over ~150 s -- sent every tick through
+// kModifyMixtureCellEnergy, split over a diamond of radius r around the fire cell by each cell's
+// heat capacity, so every cell in it rises alike (entrainment's equal-dT shares; r = 2 is
+// EntrainDepth 2, as live). Heat only: the products' mass and the oxygen drawn are left out.
+//
+// Read as the live campfire test defines P1-P3: the room mean is heat-capacity
+// weighted; P1 is the 3x3's mean gas mass per cell over the room's (lowest sample), P2 the 3x3's
+// hottest cell over the mean (worst), P3 the standing spots' (cells beside the 3x3, one and two
+// out, feet and head rows) worst over the mean. Samples from 10 s on. `skips` counts interior
+// pairs over the stir's pressure-ratio gate, from p ~ m*T (one species), summed over samples.
+void RunHeaterSweep(const Tables& t, uint16_t vacuum, uint16_t oxygen) {
+  uint16_t granite = 0;
+  if (!Resolve(t, kGranite, "Granite", &granite)) return;
+  InitSim();  // kSetTunable needs a live sim; the table then survives each shutdown below
+  const double c_o2 = t.At(oxygen)->specificHeatCapacity;
+  constexpr int kW = 19, kH = 11;           // hollow x 1..17, y 1..9
+  constexpr int kCX = 9, kCY = 3;           // the fire cell, low in the room like a campfire
+  constexpr float kCellKg = 0.08f, kStartK = 293.15f;
+  constexpr double kPowerKW = 32.0;
+  constexpr int kTicks = 750;               // 150 s at 0.2 s
+  constexpr int kWarmTicks = 50;            // samples from 10 s on
+  auto cell = [&](int x, int y) { return y * kW + x; };
+  std::vector<int> room;
+  for (int y = 1; y <= 9; ++y) {
+    for (int x = 1; x <= 17; ++x) room.push_back(cell(x, y));
+  }
+  std::vector<int> box;  // the fire's 3x3
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) box.push_back(cell(kCX + dx, kCY + dy));
+  }
+  std::vector<int> spots;  // one and two out of the 3x3's centre column, feet and head rows
+  for (int dx : {-2, -1, 1, 2}) {
+    for (int dy : {0, 1}) spots.push_back(cell(kCX + dx, kCY + dy));
+  }
+  std::vector<std::pair<int, int>> pairs;
+  for (int y = 1; y <= 9; ++y) {
+    for (int x = 1; x <= 17; ++x) {
+      if (x < 17) pairs.push_back({cell(x, y), cell(x + 1, y)});
+      if (y < 9) pairs.push_back({cell(x, y), cell(x, y + 1)});
+    }
+  }
+  printf("\n=== heater sweep: 17x9 O2 room 0.08 kg/cell, %.0f kW over a radius-r diamond, %d s "
+         "===\n", kPowerKW, kTicks / 5);
+  printf("  %-5s %-5s %9s %10s %10s %9s %10s %9s\n", "r", "k", "P1 min", "P2 worst", "P3 worst",
+         "mean K", "fire3x3 K", "skips");
+  Check(SetTunableInt("MixtureConduction", 1), "heater sweep: MixtureConduction on");
+  uint16_t co2 = 0;
+  if (!Resolve(t, simhost::kCarbonDioxide, "CarbonDioxide", &co2)) return;
+  const double c_co2 = t.At(co2)->specificHeatCapacity;
+  // mode 0: heat only. mode 1: plus the fire's mass flows at its cell, as the live campfire measured
+  // them over the fed phase -- 0.377 kg O2 drawn (radius 1, a burn's draw) and 0.488 kg CO2 made,
+  // i.e. 0.5 g and 0.66 g per 0.2 s tick -- the products at room temperature, their heat being
+  // the 32 kW already sent.
+  for (int mode : {0, 1}) {
+  printf("  -- %s --\n", mode == 0 ? "heat only" : "heat + O2 draw + CO2 products at the fire cell");
+  for (int r : {2, 3, 4}) {
+    std::vector<int> diamond;
+    for (int dy = -r; dy <= r; ++dy) {
+      for (int dx = -r; dx <= r; ++dx) {
+        const int x = kCX + dx, y = kCY + dy;
+        if (std::abs(dx) + std::abs(dy) > r || x < 1 || x > 17 || y < 1 || y > 9) continue;
+        diamond.push_back(cell(x, y));
+      }
+    }
+    for (float k : {0.0f, 0.16f, 0.33f, 0.67f, 1.2f}) {
+      if (!SetTunableFloat("RoomStirRate", k)) {
+        printf("  RoomStirRate %.2f refused\n", k);
+        continue;
+      }
+      sim_shutdown();
+      InitSim();
+      World w;
+      w.Init(kW, kH, granite, 2000.0f, kStartK);
+      for (int c : room) {
+        w.element[static_cast<size_t>(c)] = vacuum;
+        w.mass[static_cast<size_t>(c)] = 0.0f;
+      }
+      Boot(t, w);
+      ext::PromoteRoomMessage promote{room[0]};
+      sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(promote)),
+                         reinterpret_cast<const uint8_t*>(&promote));
+      std::vector<uint8_t> vis;
+      Tick(w, &vis);
+      Tick(w, &vis);
+      for (int c : room) InjectGas(c, oxygen, kCellKg, kStartK);
+      Tick(w, &vis);
+      Tick(w, &vis);
+      double p1_min = 1e9, p2_worst = -1e9, p3_worst = -1e9, last_mean = 0.0, last_fire = 0.0;
+      long skips = 0;
+      const double tick_kj = kPowerKW * 0.2;
+      for (int i = 0; i < kTicks; ++i) {
+        double hc_sum = 0.0;
+        std::vector<double> hc(diamond.size());
+        for (size_t j = 0; j < diamond.size(); ++j) {
+          hc[j] = sim_debug_gas_mass(diamond[j], oxygen) * c_o2 +
+                  sim_debug_gas_mass(diamond[j], co2) * c_co2;
+          hc_sum += hc[j];
+        }
+        for (size_t j = 0; j < diamond.size(); ++j) {
+          const float kj = hc_sum > 0.0 ? static_cast<float>(tick_kj * hc[j] / hc_sum)
+                                        : static_cast<float>(tick_kj / diamond.size());
+          ext::ModifyMixtureCellEnergyMessage m{diamond[j], kj};
+          sim_handle_message(ext::kModifyMixtureCellEnergy, static_cast<int>(sizeof(m)),
+                             reinterpret_cast<const uint8_t*>(&m));
+        }
+        if (mode == 1) {
+          MassConsumptionMessage draw{};
+          draw.cellIdx = cell(kCX, kCY);
+          draw.callbackIdx = -1;
+          draw.mass = 0.0005f;
+          draw.elementIdx = oxygen;
+          draw.radius = 1;
+          draw.height = 0;
+          sim_handle_message(static_cast<int32_t>(SimMessageHash::MassConsumption), sizeof(draw),
+                             reinterpret_cast<const uint8_t*>(&draw));
+          InjectGas(cell(kCX, kCY), co2, 0.00066f, kStartK);
+        }
+        const GameDataUpdate* u = Tick(w, &vis);
+        if (!u || i < kWarmTicks) continue;
+        double room_hc = 0.0, room_e = 0.0, room_kg = 0.0;
+        auto kg_at = [&](int c) {
+          return static_cast<double>(sim_debug_gas_mass(c, oxygen)) + sim_debug_gas_mass(c, co2);
+        };
+        auto hc_at = [&](int c) {
+          return sim_debug_gas_mass(c, oxygen) * c_o2 + sim_debug_gas_mass(c, co2) * c_co2;
+        };
+        for (int c : room) {
+          room_hc += hc_at(c);
+          room_e += hc_at(c) * u->temperature[c];
+          room_kg += kg_at(c);
+        }
+        const double mean = room_hc > 0.0 ? room_e / room_hc : 0.0;
+        double box_kg = 0.0, box_hot = 0.0;
+        for (int c : box) {
+          box_kg += kg_at(c);
+          box_hot = std::max(box_hot, static_cast<double>(u->temperature[c]));
+        }
+        double spot_hot = 0.0;
+        for (int c : spots) spot_hot = std::max(spot_hot, static_cast<double>(u->temperature[c]));
+        p1_min = std::min(p1_min, (box_kg / box.size()) / (room_kg / room.size()));
+        p2_worst = std::max(p2_worst, box_hot - mean);
+        p3_worst = std::max(p3_worst, spot_hot - mean);
+        last_mean = mean;
+        last_fire = u->temperature[cell(kCX, kCY)];
+        for (const auto& pr : pairs) {
+          // moles x T: O2 32, CO2 44 g/mol
+          auto nt = [&](int c) {
+            return (sim_debug_gas_mass(c, oxygen) / 32.0 + sim_debug_gas_mass(c, co2) / 44.0) *
+                   u->temperature[c];
+          };
+          const double pa = nt(pr.first);
+          const double pb = nt(pr.second);
+          if (pa > 0.0 && pb > 0.0 && (pa > 1.2 * pb || pb > 1.2 * pa)) ++skips;
+        }
+      }
+      printf("  %-5d %-5.2f %8.1f%% %+9.0fK %+9.0fK %9.1f %10.1f %9ld\n", r, k, 100.0 * p1_min,
+             p2_worst, p3_worst, last_mean, last_fire, skips);
+    }
+  }
+  }
+  printf("  P1 >= 25%%, P2 <= +1000 K, P3 <= +300 K (signed). skips: interior pair-samples over "
+         "ratio 1.2 (%zu pairs x %d samples).\n", pairs.size(), kTicks - kWarmTicks);
+  SetTunableFloat("RoomStirRate", 0.33f);
+  sim_shutdown();
+}
+
+// THE GEOMETRY SWEEP (`--heater-geometry`): the heater sweep passed P1-P3 at
+// k = 0.16 where a live campfire test (k = 0.67) stood ~1100 K at its standing spots after the
+// promotion transient. This walks the heater sweep's 17x9 room toward the live one a step at a
+// time, so the step that opens the gap names the cause: the fire on the floor (live: the 3x3's
+// bottom row is the jacket), insulating walls (live: the gas held all but ~2% of the heat), the
+// live fed power (~60 kW, "room heat at 60 kW"), and the live room (~560 cells at 0.08 kg, ~40x14).
+// Heat only, r = 2. Same P1-P3 reading; plus the fireside profile at the end, as the live test logs it.
+void RunHeaterGeometry(const Tables& t, uint16_t vacuum, uint16_t oxygen) {
+  uint16_t granite = 0, neutronium = 0;
+  if (!Resolve(t, kGranite, "Granite", &granite)) return;
+  if (!Resolve(t, 1838482828, "Neutronium", &neutronium)) return;
+  InitSim();
+  const double c_o2 = t.At(oxygen)->specificHeatCapacity;
+  struct Geo {
+    const char* name;
+    int w, h, fy;
+    bool insulated;
+    double kw;
+  };
+  const Geo geos[] = {
+      {"A sweep 17x9 fire y3 granite 32kW", 17, 9, 3, false, 32.0},
+      {"B + fire on the floor", 17, 9, 1, false, 32.0},
+      {"C + neutronium walls", 17, 9, 1, true, 32.0},
+      {"D + 60 kW", 17, 9, 1, true, 60.0},
+      {"E + live room 40x14", 40, 14, 1, true, 60.0},
+      {"F live room, fire y3", 40, 14, 3, true, 60.0},
+  };
+  constexpr float kCellKg = 0.08f, kStartK = 293.15f;
+  constexpr int kTicks = 750, kWarmTicks = 50;
+  printf("\n=== heater geometry: heat only, r=2, %d s ===\n", kTicks / 5);
+  Check(SetTunableInt("MixtureConduction", 1), "heater geometry: MixtureConduction on");
+  for (const Geo& g : geos) {
+    const int kW = g.w + 2, kH = g.h + 2;
+    const int kCX = 1 + g.w / 2, kCY = g.fy;
+    auto cell = [&](int x, int y) { return y * kW + x; };
+    std::vector<int> room, box, spots, diamond;
+    for (int y = 1; y <= g.h; ++y)
+      for (int x = 1; x <= g.w; ++x) room.push_back(cell(x, y));
+    for (int dy = -1; dy <= 1; ++dy)
+      for (int dx = -1; dx <= 1; ++dx) {
+        const int y = kCY + dy;
+        if (y >= 1) box.push_back(cell(kCX + dx, y));
+      }
+    for (int dx : {-2, -1, 1, 2})
+      for (int dy : {0, 1}) spots.push_back(cell(kCX + dx, kCY + dy));
+    for (int dy = -2; dy <= 2; ++dy)
+      for (int dx = -2; dx <= 2; ++dx) {
+        const int x = kCX + dx, y = kCY + dy;
+        if (std::abs(dx) + std::abs(dy) > 2 || x < 1 || x > g.w || y < 1 || y > g.h) continue;
+        diamond.push_back(cell(x, y));
+      }
+    printf("  -- %s --\n", g.name);
+    for (float k : {0.16f, 0.67f}) {
+      if (!SetTunableFloat("RoomStirRate", k)) {
+        printf("  RoomStirRate %.2f refused\n", k);
+        continue;
+      }
+      sim_shutdown();
+      InitSim();
+      World w;
+      w.Init(kW, kH, g.insulated ? neutronium : granite, 2000.0f, kStartK);
+      for (int c : room) {
+        w.element[static_cast<size_t>(c)] = vacuum;
+        w.mass[static_cast<size_t>(c)] = 0.0f;
+      }
+      Boot(t, w);
+      ext::PromoteRoomMessage promote{room[0]};
+      sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(promote)),
+                         reinterpret_cast<const uint8_t*>(&promote));
+      std::vector<uint8_t> vis;
+      Tick(w, &vis);
+      Tick(w, &vis);
+      for (int c : room) InjectGas(c, oxygen, kCellKg, kStartK);
+      Tick(w, &vis);
+      Tick(w, &vis);
+      double p2 = -1e9, p3 = -1e9, mean = 0.0;
+      const GameDataUpdate* u = nullptr;
+      for (int i = 0; i < kTicks; ++i) {
+        double hc_sum = 0.0;
+        std::vector<double> hc(diamond.size());
+        for (size_t j = 0; j < diamond.size(); ++j) {
+          hc[j] = sim_debug_gas_mass(diamond[j], oxygen) * c_o2;
+          hc_sum += hc[j];
+        }
+        for (size_t j = 0; j < diamond.size(); ++j) {
+          const float kj = static_cast<float>(g.kw * 0.2 * (hc_sum > 0.0 ? hc[j] / hc_sum
+                                                                         : 1.0 / diamond.size()));
+          ext::ModifyMixtureCellEnergyMessage m{diamond[j], kj};
+          sim_handle_message(ext::kModifyMixtureCellEnergy, static_cast<int>(sizeof(m)),
+                             reinterpret_cast<const uint8_t*>(&m));
+        }
+        u = Tick(w, &vis);
+        if (!u || i < kWarmTicks) continue;
+        double room_hc = 0.0, room_e = 0.0;
+        for (int c : room) {
+          const double h = sim_debug_gas_mass(c, oxygen) * c_o2;
+          room_hc += h;
+          room_e += h * u->temperature[c];
+        }
+        mean = room_hc > 0.0 ? room_e / room_hc : 0.0;
+        double bh = 0.0, sh = 0.0;
+        for (int c : box) bh = std::max(bh, static_cast<double>(u->temperature[c]));
+        for (int c : spots) sh = std::max(sh, static_cast<double>(u->temperature[c]));
+        p2 = std::max(p2, bh - mean);
+        p3 = std::max(p3, sh - mean);
+      }
+      if (!u) continue;
+      auto T = [&](int dx, int dy) { return u->temperature[cell(kCX + dx, kCY + dy)]; };
+      printf("  k %.2f  P2 %+6.0fK  P3 %+6.0fK  mean %6.1f | fire %5.0f  1 feet %5.0f head %5.0f"
+             "  2 feet %5.0f head %5.0f  far wall %5.0f\n",
+             k, p2, p3, mean, T(0, 0), T(-1, 0), T(-1, 1), T(-2, 0), T(-2, 1),
+             u->temperature[cell(1, g.h)]);
+    }
+  }
+  SetTunableFloat("RoomStirRate", 0.33f);
+  sim_shutdown();
+}
+
+// THE STALE-MASS PROBE (`--stale-mass`). A live campfire test saw vanilla Grid.Mass stay at the
+// room's 0.08 kg in promoted cells after the first PromoteAndMix blocked add, until the next one.
+// This asks the native half: a 10x4 O2 room at 0.08 kg/cell, one
+// blocked CO2 add at a corner under kBlockedGasAddPromoteAndMix, then the PUBLISHED
+// GameDataUpdate element/mass at the add cell, the far corner and the middle, tick by tick. Vacuum/0
+// everywhere from the first publish after the drain means the native side is clean and the stale
+// reading is the managed side's.
+void RunStaleMass(const Tables& t, uint16_t vacuum, uint16_t oxygen) {
+  uint16_t granite = 0, co2 = 0;
+  if (!Resolve(t, kGranite, "Granite", &granite)) return;
+  if (!Resolve(t, simhost::kCarbonDioxide, "CarbonDioxide", &co2)) return;
+  constexpr int kW = 12, kH = 6;
+  auto cell = [&](int x, int y) { return y * kW + x; };
+  const int add_c = cell(1, 1), far_c = cell(10, 4), mid_c = cell(5, 2);
+  printf("\n=== stale mass: 10x4 O2 room 0.08 kg/cell, one blocked 0.2 kg CO2 add at (1,1) ===\n");
+  InitSim();
+  World w;
+  w.Init(kW, kH, granite, 2000.0f, 293.15f);
+  for (int y = 1; y <= 4; ++y)
+    for (int x = 1; x <= 10; ++x) {
+      w.element[static_cast<size_t>(cell(x, y))] = oxygen;
+      w.mass[static_cast<size_t>(cell(x, y))] = 0.08f;
+    }
+  // Klei displaces the cell's gas into a neighbour holding the same element, so the add is only
+  // BLOCKED when it cannot: the add cell holds hydrogen among oxygen, as vftest's own arm 2.
+  uint16_t h2 = 0;
+  if (!Resolve(t, simhost::kHydrogen, "Hydrogen", &h2)) return;
+  w.element[static_cast<size_t>(add_c)] = h2;
+  w.mass[static_cast<size_t>(add_c)] = 0.05f;
+  const GameDataUpdate* u = Boot(t, w);
+  std::vector<uint8_t> vis;
+  u = Tick(w, &vis);
+  u = Tick(w, &vis);
+  ext::SetBlockedGasAddPolicyMessage pm{ext::kBlockedGasAddPromoteAndMix};
+  sim_handle_message(ext::kSetBlockedGasAddPolicy, static_cast<int>(sizeof(pm)),
+                     reinterpret_cast<const uint8_t*>(&pm));
+  ModifyCellMessage mc{};
+  mc.cellIdx = add_c;
+  mc.callbackIdx = -1;
+  mc.temperature = 350.0f;
+  mc.mass = 0.2f;
+  mc.elementIdx = co2;
+  mc.replaceType = 0;
+  mc.diseaseIdx = 0xFF;
+  sim_handle_message(static_cast<int32_t>(SimMessageHash::ModifyCell), sizeof(mc),
+                     reinterpret_cast<const uint8_t*>(&mc));
+  int stale_total = 0;
+  for (int i = 1; i <= 6; ++i) {
+    u = Tick(w, &vis);
+    if (!u) break;
+    int stale = 0;
+    for (int y = 1; y <= 4; ++y)
+      for (int x = 1; x <= 10; ++x)
+        if (u->elementIdx[cell(x, y)] != vacuum || u->mass[cell(x, y)] != 0.0f) ++stale;
+    // Tick +1 publishes the frame the add was queued in (a queued message lands on the NEXT
+    // tick), so the verdict counts from tick +2.
+    if (i >= 2) stale_total += stale;
+    printf("  tick +%d: add_c %s %.4f kg | mid_c %s %.4f | far_c %s %.4f | owned add_c %d far_c %d | "
+           "mixture O2 far_c %.4f | cells not Vacuum/0: %d of 40\n",
+           i, u->elementIdx[add_c] == vacuum ? "Vac" : (u->elementIdx[add_c] == oxygen ? "O2" : "?"),
+           u->mass[add_c], u->elementIdx[mid_c] == vacuum ? "Vac" : "O2", u->mass[mid_c],
+           u->elementIdx[far_c] == vacuum ? "Vac" : "O2", u->mass[far_c], sim_debug_room_owned(add_c),
+           sim_debug_room_owned(far_c), sim_debug_gas_mass(far_c, oxygen), stale);
+  }
+  printf("  verdict: %s\n", stale_total == 0 ? "native publishes Vacuum/0 room-wide -> managed side"
+                                            : "native publishes stale vanilla mass");
+  sim_shutdown();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -623,6 +1019,12 @@ int main(int argc, char** argv) {
   sim_room_id = reinterpret_cast<int32_t (*)(int32_t)>(GetProcAddress(g_sim, "SIM_RoomId"));
   if (!sim_room_id) {
     printf("SIM_RoomId not exported by %s\n", dll);
+    return 1;
+  }
+  sim_promote_room_with_gas = reinterpret_cast<int32_t (*)(int32_t, float*)>(
+      GetProcAddress(g_sim, "SIM_PromoteRoomWithGas"));
+  if (!sim_promote_room_with_gas) {
+    printf("SIM_PromoteRoomWithGas not exported by %s\n", dll);
     return 1;
   }
   sim_room_aggregate = reinterpret_cast<int32_t (*)(int32_t, OniRoomAggregate*)>(
@@ -702,6 +1104,19 @@ int main(int argc, char** argv) {
       GetProcAddress(g_sim, "SIM_ExtEventStreamDescribe"));
   if (!sim_ext_stream_describe) {
     printf("SIM_ExtEventStreamDescribe not exported by %s\n", dll);
+    return 1;
+  }
+  sim_ext_multi_disease_slots = reinterpret_cast<int32_t (*)()>(
+      GetProcAddress(g_sim, "SIM_ExtMultiDiseaseSlots"));
+  if (!sim_ext_multi_disease_slots) {
+    printf("SIM_ExtMultiDiseaseSlots not exported by %s\n", dll);
+    return 1;
+  }
+  sim_ext_read_cell_diseases =
+      reinterpret_cast<int32_t (*)(int32_t, ext::ExtCellDisease*, int32_t)>(
+          GetProcAddress(g_sim, "SIM_ExtReadCellDiseases"));
+  if (!sim_ext_read_cell_diseases) {
+    printf("SIM_ExtReadCellDiseases not exported by %s\n", dll);
     return 1;
   }
   sim_ext_phase_count = reinterpret_cast<int32_t (*)()>(
@@ -794,6 +1209,12 @@ int main(int argc, char** argv) {
       GetProcAddress(g_sim, "SIM_GasPressure"));
   if (!sim_gas_pressure) {
     printf("SIM_GasPressure not exported by %s\n", dll);
+    return 1;
+  }
+  sim_gas_temperature = reinterpret_cast<float (*)(int32_t)>(
+      GetProcAddress(g_sim, "SIM_GasTemperature"));
+  if (!sim_gas_temperature) {
+    printf("SIM_GasTemperature not exported by %s\n", dll);
     return 1;
   }
   sim_compute_gas_pressure = reinterpret_cast<float (*)(
@@ -889,6 +1310,20 @@ int main(int argc, char** argv) {
   if (!Resolve(t, kOxygenHash, "Oxygen", &oxygen)) return 1;
   printf("  Oxygen idx=%u molarMass=%f state=%u\n", oxygen, t.At(oxygen)->molarMass,
          t.At(oxygen)->state);
+  for (int i = 1; i < argc; ++i) {
+    if (!strcmp(argv[i], "--heater-sweep")) {
+      RunHeaterSweep(t, vacuum, oxygen);
+      return 0;
+    }
+    if (!strcmp(argv[i], "--stale-mass")) {
+      RunStaleMass(t, vacuum, oxygen);
+      return 0;
+    }
+    if (!strcmp(argv[i], "--heater-geometry")) {
+      RunHeaterGeometry(t, vacuum, oxygen);
+      return 0;
+    }
+  }
 
   printf("=== vftest: real message pipeline, gas mixing ===\n");
   InitSim();
@@ -1031,8 +1466,8 @@ int main(int argc, char** argv) {
            ext::kExtMessageCount);
 
     bool index_ok = true, id_ok = true, name_ok = true, enum_ok = true;
-    // The next id the list should hold. It steps over exactly the ids `kExtMessageReservedIds`
-    // counts -- "ONIR" and "ONIT", reserved for messages not in this release -- and over nothing else.
+    // The next id the list should hold. It may step over only an id `kExtMessageReservedIds`
+    // counts (none in this release), and over nothing else.
     int32_t want_id = ext::kExtMessageIdFirst;
     int32_t stepped_over = 0;
     for (int32_t i = 0; i < sim_ext_message_count(); ++i) {
@@ -1046,7 +1481,7 @@ int main(int argc, char** argv) {
       // The id is the wire number and the index is a position in a list, and the whole point
       // of publishing both is that they are different things. Contiguity is the header's own
       // documented property, checked here through the boundary rather than assumed.
-      while (md.id != want_id && (want_id == 0x4F4E4952 || want_id == 0x4F4E4954)) {
+      while (md.id != want_id && want_id == 0x4F4E495A) {
         ++want_id;
         ++stepped_over;
       }
@@ -2599,7 +3034,12 @@ int main(int argc, char** argv) {
   // exactly two SimHashes, `MassConsumption` and `MassEmission`. This proves the emission
   // half: `ApplyMassEmission`, for a promoted cell receiving a gas, redirects into the
   // mixture layer (`gas::InjectSpecies`) instead of vanilla's single-element `PhaseEntry`.
-  printf("\n=== vftest: promoted cell redirects vanilla gas emission into the mixture ===\n");
+  // This section measures another mechanism in a promoted cell that sits in Granite at a
+  // different temperature; the cell would also conduct with its walls, so
+  // MixtureConduction is off for it and back on after it.
+  Check(SetTunableInt("MixtureConduction", 0), "MixtureConduction off for this section");
+  printf("\n=== vftest: promoted cell redirects vanilla gas emission into the mixture "
+         "===\n");
   sim_shutdown();
   InitSim();
   uint16_t emit_granite = 0;
@@ -2726,7 +3166,574 @@ int main(int argc, char** argv) {
           "two gases' own m*c*T");
   }
 
-  // ModifyCell is a THIRD gas-writing path: CO2Manager.SpawnBreath (a dupe's
+  // kModifyMixtureCellEnergy. Same sealed, promoted cell. A promoted cell reads
+  // Vacuum with no mass, so Klei's ModifyCellEnergy refuses it and the heat is deleted (the
+  // defect a live sprinkler test found). The new message prices the heat against the mixture's
+  // m*c and lands it, both signs. Ledger fields 11 (cell_energy_msg) and 12
+  // (cell_energy_refused): the mixture's share is booked in neither, a refusal in 12. Two ticks
+  // after every write, as the injection arm above takes: the published temperature of a cell a
+  // message wrote lands a tick after the write.
+  Check(SetTunableInt("MixtureConduction", 1), "MixtureConduction back on after it");
+  printf("\n=== vftest: heat into a mixture cell (ext::kModifyMixtureCellEnergy) ===\n");
+  {
+    // The cell sits in Granite at 300 K. A promoted cell conducts with its
+    // walls, which would pull every temperature below back toward 300 K between the payment and
+    // the read; this section measures the message alone, so conduction is off for it.
+    Check(SetTunableInt("MixtureConduction", 0),
+          "MixtureConduction can be set to 0 for the message-only checks");
+    auto ledger = reinterpret_cast<int (*)(double*, int)>(
+        GetProcAddress(g_sim, "SIM_DebugEnergyLedger"));
+    Check(ledger != nullptr, "SIM_DebugEnergyLedger is exported");
+    auto send_mix_energy = [](int32_t cell, float kj) {
+      ext::ModifyMixtureCellEnergyMessage m{cell, kj};
+      sim_handle_message(ext::kModifyMixtureCellEnergy, static_cast<int>(sizeof(m)),
+                         reinterpret_cast<const uint8_t*>(&m));
+    };
+    sim_shutdown();
+    InitSim();
+    World me;
+    me.Init(kEW, 3, emit_granite, 2000.0f, 300.0f);
+    me.element[kEmitCell] = vacuum;
+    me.mass[kEmitCell] = 0.0f;
+    const GameDataUpdate* gm = Boot(t, me);
+    std::vector<uint8_t> me_visible;
+    ext::PromoteRoomMessage me_promote{kEmitCell};
+    sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(me_promote)),
+                       reinterpret_cast<const uint8_t*>(&me_promote));
+    gm = Tick(me, &me_visible);
+    gm = Tick(me, &me_visible);
+
+    // 1. Nothing in the cell yet, and Granite all round: nothing lands and no gas neighbour can
+    //    take it, so the payment is HELD in the cell's carry --
+    //    field 40 the stock, 44 the ONIZ share of it, 41 the reason -- and nothing is refused.
+    //    Without the carry the 10 kJ were refused and deleted.
+    double b[45] = {0}, a[45] = {0};
+    if (ledger) ledger(b, 45);
+    send_mix_energy(kEmitCell, 10.0f);
+    gm = Tick(me, &me_visible);
+    gm = Tick(me, &me_visible);
+    if (ledger) ledger(a, 45);
+    printf("  empty promoted cell, +10 kJ: msg %+.6f refused %+.6f under-mass %+.6f carried "
+           "%+.6f held %+.6f kJ\n", a[11] - b[11], a[12] - b[12], a[41] - b[41], a[44] - b[44],
+           a[40] - b[40]);
+    Check(ledger && std::fabs(a[12] - b[12]) < 1e-6 && a[11] - b[11] == 0.0,
+          "a mixture cell holding nothing refuses none of the heat");
+    Check(ledger && std::fabs((a[41] - b[41]) - 10.0) < 1e-6 &&
+              std::fabs((a[44] - b[44]) - 10.0) < 1e-6 && std::fabs((a[40] - b[40]) - 10.0) < 1e-6,
+          "it books the reason as under the mass floor and holds all 10 kJ in the cell's carry");
+
+    InjectGas(kEmitCell, co2, 2.0f, 300.0f);
+    gm = Tick(me, &me_visible);
+    gm = Tick(me, &me_visible);
+    const float t0 = gm ? gm->temperature[kEmitCell] : 0.0f;
+    const double hc = 2.0 * t.At(co2)->specificHeatCapacity;
+
+    // 2. Klei's ModifyCellEnergy into the same cell: the defect, held as a fact.
+    ModifyCellEnergyMessage klei{};
+    klei.cellIdx = kEmitCell;
+    klei.kilojoules = 50.0f;
+    klei.maxTemperature = 10000.0f;
+    klei.id = -1;
+    if (ledger) ledger(b, 45);
+    sim_handle_message(static_cast<int32_t>(SimMessageHash::ModifyCellEnergy), sizeof(klei),
+                       reinterpret_cast<const uint8_t*>(&klei));
+    gm = Tick(me, &me_visible);
+    gm = Tick(me, &me_visible);
+    if (ledger) ledger(a, 45);
+    const float t_klei = gm ? gm->temperature[kEmitCell] : 0.0f;
+    printf("  2 kg CO2 at %.4f K, ModifyCellEnergy +50 kJ: %.4f K, refused %+.6f kJ\n", t0,
+           t_klei, a[12] - b[12]);
+    Check(t_klei == t0 && std::fabs((a[12] - b[12]) - 50.0) < 1e-6,
+          "Klei's ModifyCellEnergy refuses a promoted cell and deletes the heat (the defect "
+          "kModifyMixtureCellEnergy exists for)");
+
+    // 3. The new message, +50 kJ then -80 kJ. The +50 kJ payment also lands the 10 kJ arm 1
+    //    held, so the cell rises by 60 kJ / (m*c) and the carry empties.
+    if (ledger) ledger(b, 45);
+    send_mix_energy(kEmitCell, 50.0f);
+    gm = Tick(me, &me_visible);
+    gm = Tick(me, &me_visible);
+    if (ledger) ledger(a, 45);
+    const float t_hot = gm ? gm->temperature[kEmitCell] : 0.0f;
+    const double want_hot = t0 + 60.0 / hc;
+    printf("  kModifyMixtureCellEnergy +50 kJ (+10 held): %.4f K, want %.4f K; msg %+.6f refused "
+           "%+.6f held %+.6f kJ\n", t_hot, want_hot, a[11] - b[11], a[12] - b[12], a[40] - b[40]);
+    Check(std::fabs(t_hot - want_hot) < 0.01,
+          "kModifyMixtureCellEnergy heats a promoted cell by kJ / (the mixture's m*c), and the "
+          "heat a refused payment left in the carry lands with the cell's next payment");
+    Check(ledger && std::fabs((a[40] - b[40]) - (-10.0)) < 1e-6,
+          "and the carry gives up exactly what it held (field 40 -10 kJ)");
+    Check(ledger && a[11] - b[11] == 0.0 && std::fabs(a[12] - b[12]) < 0.01,
+          "and books the mixture's share nowhere: nothing as cell_energy_msg, only float "
+          "rounding as refused");
+
+    send_mix_energy(kEmitCell, -80.0f);
+    gm = Tick(me, &me_visible);
+    gm = Tick(me, &me_visible);
+    const float t_cold = gm ? gm->temperature[kEmitCell] : 0.0f;
+    const double want_cold = t_hot - 80.0 / hc;
+    printf("  kModifyMixtureCellEnergy -80 kJ: %.4f K, want %.4f K\n", t_cold, want_cold);
+    Check(std::fabs(t_cold - want_cold) < 0.01,
+          "and a negative payment cools it by the same rule");
+
+    // 4. Clamp: a payment past 1 K stops at 1 K. The cut was once refused; now, with no
+    //    gas neighbour, it is held in the carry (negative: heat the cell still owes).
+    if (ledger) ledger(b, 45);
+    const double to_floor = hc * (static_cast<double>(t_cold) - 1.0);
+    send_mix_energy(kEmitCell, -static_cast<float>(to_floor) - 100.0f);
+    gm = Tick(me, &me_visible);
+    gm = Tick(me, &me_visible);
+    if (ledger) ledger(a, 45);
+    const float t_floor = gm ? gm->temperature[kEmitCell] : 0.0f;
+    printf("  past the floor by 100 kJ: %.4f K, refused %+.6f clamp %+.6f carried %+.6f kJ\n",
+           t_floor, a[12] - b[12], a[42] - b[42], a[44] - b[44]);
+    Check(t_floor == 1.0f && std::fabs(a[12] - b[12]) < 1e-6,
+          "a payment past 1 K stops there and refuses nothing");
+    Check(ledger && std::fabs((a[42] - b[42]) - (-100.0)) < 0.05 &&
+              std::fabs((a[44] - b[44]) - (-100.0)) < 0.05,
+          "the cut is booked as clamped and held in the carry");
+
+    // 5. A gas neighbour takes what the cell cannot. A fresh world: (1,1) and (2,1) each hold 1 kg
+    //    of VANILLA Oxygen at 300 K (neither promoted, so all their heat is in field 0), Neutronium
+    //    (Unobtanium) round both: two gas cells side by side, so neither empties into the other
+    //    the way a vacuum cell would fill. Not Granite: 10000 K gas melts a Granite wall inside
+    //    one tick, and the melt moves field 0 by m*(c_magma - c_granite)*T on top of the payment
+    //    (+13389.8 kJ against 9848.5 when it was Granite). A payment that would take
+    //    (1,1) 100 kJ past the 10000 K ceiling stops it there (the ceiling, not the 1 K floor,
+    //    because oxygen at 1 K would liquefy and book a phase change), and the +100 kJ cut lands
+    //    in (2,1): field 42 (clamped) and field 43 (handed) each +100, nothing refused, nothing
+    //    held, and the grid's own sum (field 0) moves by the whole payment.
+    sim_shutdown();
+    InitSim();
+    uint16_t unobtanium = 0;
+    if (!Resolve(t, 1838482828, "Unobtanium", &unobtanium)) return 1;
+    World hn;
+    hn.Init(kEW, 3, unobtanium, 2000.0f, 300.0f);
+    hn.element[kEmitCell] = oxygen;
+    hn.mass[kEmitCell] = 1.0f;
+    hn.element[kEmitCell + 1] = oxygen;
+    hn.mass[kEmitCell + 1] = 1.0f;
+    const GameDataUpdate* gh = Boot(t, hn);
+    std::vector<uint8_t> hn_visible;
+    gh = Tick(hn, &hn_visible);
+    const double c_ox = 1.0 * t.At(oxygen)->specificHeatCapacity;
+    const float t_a = gh ? gh->temperature[kEmitCell] : 300.0f;
+    const double pay = c_ox * (10000.0 - static_cast<double>(t_a)) + 100.0;
+    if (ledger) ledger(b, 45);
+    send_mix_energy(kEmitCell, static_cast<float>(pay));
+    gh = Tick(hn, &hn_visible);
+    gh = Tick(hn, &hn_visible);
+    if (ledger) ledger(a, 45);
+    printf("  1 kg O2 paid %.3f kJ (100 past 10000 K) beside 1 kg O2: clamp %+.4f handed %+.4f refused "
+           "%+.6f carried %+.6f grid %+.4f kJ\n", pay, a[42] - b[42], a[43] - b[43], a[12] - b[12],
+           a[44] - b[44], a[0] - b[0]);
+    Check(ledger && std::fabs((a[42] - b[42]) - 100.0) < 0.05 &&
+              std::fabs((a[43] - b[43]) - 100.0) < 0.05 && std::fabs(a[44] - b[44]) < 1e-3,
+          "a cut the cell cannot take lands in its gas neighbour, none held");
+    Check(ledger && std::fabs(a[12] - b[12]) < 1e-3,
+          "and nothing is refused");
+    Check(ledger && std::fabs((a[0] - b[0]) - pay) < 0.1,
+          "the grid's own energy moves by the whole payment: the books close with the heat moved, "
+          "not deleted");
+
+    // 6. Never through a corner. A fresh 5x4 world: (1,1) and (2,2) each hold 1 kg of vanilla
+    //    Oxygen, diagonal to each other across a Granite corner -- (2,1) and (1,2) are solid. The
+    //    same over-the-ceiling payment to (1,1) must hand nothing to (2,2): the +100 kJ is held.
+    sim_shutdown();
+    InitSim();
+    World dc;
+    dc.Init(kEW, 4, emit_granite, 2000.0f, 300.0f);
+    dc.element[kEmitCell] = oxygen;
+    dc.mass[kEmitCell] = 1.0f;
+    constexpr int kDiag = 2 * kEW + 2;
+    dc.element[kDiag] = oxygen;
+    dc.mass[kDiag] = 1.0f;
+    const GameDataUpdate* gd = Boot(t, dc);
+    std::vector<uint8_t> dc_visible;
+    gd = Tick(dc, &dc_visible);
+    const float t_d = gd ? gd->temperature[kEmitCell] : 300.0f;
+    const double pay_d = c_ox * (10000.0 - static_cast<double>(t_d)) + 100.0;
+    if (ledger) ledger(b, 45);
+    send_mix_energy(kEmitCell, static_cast<float>(pay_d));
+    gd = Tick(dc, &dc_visible);
+    gd = Tick(dc, &dc_visible);
+    if (ledger) ledger(a, 45);
+    printf("  diagonal O2 across a Granite corner: handed %+.4f carried %+.4f refused %+.6f kJ\n",
+           a[43] - b[43], a[44] - b[44], a[12] - b[12]);
+    Check(ledger && std::fabs(a[43] - b[43]) < 1e-9 && std::fabs((a[44] - b[44]) - 100.0) < 0.05,
+          "a gas cell diagonal across a solid corner gets nothing: the cut is held, not handed");
+
+    // 7. A positive payment never cools anything (the sim's half of the FLE physical request, fw
+    //    0.91: a drop warmer than the gas only warms it). Two VANILLA 1 kg O2 cells at 100 K,
+    //    Neutronium round both (no conduction, no melt), +5 kJ to (1,1): no cell's temperature
+    //    falls, and the ONIZ clamp, hand-off and carry move by nothing negative. In a live sprinkler
+    //    test the cold column booked clamp -386.4 and handed -431.3 kJ, all of it cooling.
+    sim_shutdown();
+    InitSim();
+    World pw;
+    pw.Init(kEW, 3, unobtanium, 2000.0f, 100.0f);
+    pw.element[kEmitCell] = oxygen;
+    pw.mass[kEmitCell] = 1.0f;
+    pw.temperature[kEmitCell] = 100.0f;
+    pw.element[kEmitCell + 1] = oxygen;
+    pw.mass[kEmitCell + 1] = 1.0f;
+    pw.temperature[kEmitCell + 1] = 100.0f;
+    const GameDataUpdate* gp = Boot(t, pw);
+    std::vector<uint8_t> pw_visible;
+    gp = Tick(pw, &pw_visible);
+    const float p_a0 = gp ? gp->temperature[kEmitCell] : 0.0f;
+    const float p_b0 = gp ? gp->temperature[kEmitCell + 1] : 0.0f;
+    if (ledger) ledger(b, 45);
+    send_mix_energy(kEmitCell, 5.0f);
+    gp = Tick(pw, &pw_visible);
+    gp = Tick(pw, &pw_visible);
+    if (ledger) ledger(a, 45);
+    const float p_a1 = gp ? gp->temperature[kEmitCell] : 0.0f;
+    const float p_b1 = gp ? gp->temperature[kEmitCell + 1] : 0.0f;
+    printf("  +5 kJ into 100 K O2 beside 100 K O2: %.4f -> %.4f K, neighbour %.4f -> %.4f K; clamp "
+           "%+.6f handed %+.6f carried %+.6f kJ\n", p_a0, p_a1, p_b0, p_b1, a[42] - b[42],
+           a[43] - b[43], a[44] - b[44]);
+    Check(gp && p_a1 >= p_a0 && p_b1 >= p_b0 - 1e-3f && p_a1 > p_a0,
+          "a positive payment warms its cell and lowers no cell's temperature");
+    Check(ledger && a[42] - b[42] >= -1e-6 && a[43] - b[43] >= -1e-6 && a[44] - b[44] >= -1e-6,
+          "and books nothing negative as clamped, handed or carried: no cell is asked below its "
+          "own temperature");
+
+    // 8. THE CARRY SURVIVES A SAVE (save blob v21, kSaveVersionCellEnergyCarry).
+    //    Arm 1's empty promoted cell again, +10 kJ held. (a) the save is a v21 blob whose last
+    //    16 bytes are its carry tail -- one entry, 10 kJ -- and (d) with the multi-disease policy
+    //    off, the v20 disease-slot list before it is EMPTY (a zero count, legal from v21 only).
+    //    (c) the same blob cut back to v19 (no disease list, no carry tail) loads with the carry
+    //    zero; (a) the v21 blob loads with field 40 back at 10, and the cell's next payment lands
+    //    the 10 with it. (b) once the carry has landed, the world saves below v21 again.
+    //    vftest reads headers, not saveblob.h, so the layout is checked from the end.
+    sim_shutdown();
+    InitSim();
+    World sv;
+    sv.Init(kEW, 3, emit_granite, 2000.0f, 300.0f);
+    sv.element[kEmitCell] = vacuum;
+    sv.mass[kEmitCell] = 0.0f;
+    const GameDataUpdate* gs = Boot(t, sv);
+    std::vector<uint8_t> sv_visible;
+    ext::PromoteRoomMessage sv_promote{kEmitCell};
+    sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(sv_promote)),
+                       reinterpret_cast<const uint8_t*>(&sv_promote));
+    gs = Tick(sv, &sv_visible);
+    gs = Tick(sv, &sv_visible);
+    send_mix_energy(kEmitCell, 10.0f);
+    gs = Tick(sv, &sv_visible);
+    gs = Tick(sv, &sv_visible);
+    if (ledger) ledger(a, 45);
+    const double held_before = a[40];
+    const std::vector<uint8_t> blob = Save(0, 0);
+    int32_t version = 0, carry_count = 0, slot_count = -1;
+    double carry_kj = 0.0;
+    if (blob.size() > 40) {
+      memcpy(&version, blob.data() + 8, 4);
+      memcpy(&carry_count, blob.data() + blob.size() - 16, 4);
+      memcpy(&carry_kj, blob.data() + blob.size() - 8, 8);
+      memcpy(&slot_count, blob.data() + blob.size() - 20, 4);
+    }
+    printf("  carry save: held %+.6f kJ; blob v%d, %zu bytes, carry tail %d entry %+.6f kJ, "
+           "disease-slot count %d\n", held_before, version, blob.size(), carry_count, carry_kj,
+           slot_count);
+    Check(version == 21 && carry_count == 1 && std::fabs(carry_kj - 10.0) < 1e-9,
+          "(a) a world holding a carry saves a v21 blob whose tail carries it: one entry, 10 kJ");
+    Check(version == 21 && slot_count == 0,
+          "(d) with the multi-disease policy off, the v20 disease-slot list before it is empty");
+
+    auto load_blob = [&](const std::vector<uint8_t>& lb) {
+      sim_handle_message(static_cast<int32_t>(SimMessageHash::Load), static_cast<int>(lb.size()),
+                         lb.data());
+    };
+    std::vector<uint8_t> v19(blob.begin(), blob.end() - 20);
+    const int32_t nineteen = 19;
+    memcpy(v19.data() + 8, &nineteen, 4);
+    load_blob(v19);
+    gs = Tick(sv, &sv_visible);
+    if (ledger) ledger(a, 45);
+    printf("  v19 cut of it loaded: held %+.6f kJ\n", a[40]);
+    Check(ledger && blob.size() > 40 && std::fabs(a[40]) < 1e-9,
+          "(c) a blob below v21 loads with every carry zero");
+
+    load_blob(blob);
+    gs = Tick(sv, &sv_visible);
+    if (ledger) ledger(a, 45);
+    printf("  v21 loaded: held %+.6f kJ\n", a[40]);
+    Check(ledger && std::fabs(a[40] - 10.0) < 1e-9,
+          "(a) the v21 blob loads with the carry back: field 40 holds the 10 kJ again");
+
+    InjectGas(kEmitCell, co2, 2.0f, 300.0f);
+    gs = Tick(sv, &sv_visible);
+    gs = Tick(sv, &sv_visible);
+    const float s_t0 = gs ? gs->temperature[kEmitCell] : 0.0f;
+    const double s_hc = 2.0 * t.At(co2)->specificHeatCapacity;
+    send_mix_energy(kEmitCell, 50.0f);
+    gs = Tick(sv, &sv_visible);
+    gs = Tick(sv, &sv_visible);
+    if (ledger) ledger(b, 45);
+    const float s_t1 = gs ? gs->temperature[kEmitCell] : 0.0f;
+    const double s_want = s_t0 + 60.0 / s_hc;
+    printf("  after the load, +50 kJ (+10 held): %.4f K, want %.4f K; held %+.6f kJ\n", s_t1,
+           s_want, b[40]);
+    Check(std::fabs(s_t1 - s_want) < 0.01 && ledger && std::fabs(b[40]) < 1e-6,
+          "and the cell's next payment lands the saved 10 kJ with it");
+
+    const std::vector<uint8_t> after = Save(0, 0);
+    int32_t after_version = 0;
+    if (after.size() > 12) memcpy(&after_version, after.data() + 8, 4);
+    printf("  once landed, the save is v%d\n", after_version);
+    Check(after_version > 0 && after_version < 21,
+          "(b) with no carry held, the world saves below v21 again, exactly as before");
+    Check(SetTunableInt("MixtureConduction", 1), "MixtureConduction set back to its default");
+  }
+
+  // MIXTURE CONDUCTION.
+  // `StepConduction`'s promotion gate refused every pair with an end in a promoted room, so a
+  // promoted room never exchanged heat with its walls and its pond conducted with nothing (a live
+  // sprinkler test's box held ~1100 K through its close). Five small worlds, each on a fresh sim:
+  //   1. parity: one O2 cell in Granite, vanilla, against the same cell promoted and refilled --
+  //      the first conduction step moves both by the same amount (mass-fraction weighting of a
+  //      one-species mixture is the element's own value);
+  //   2. the promoted cell keeps cooling into its walls, the mixture's loss is the grid's gain,
+  //      and the ledger books exactly that as `emittedenergy`; at MixtureConduction 0 it is
+  //      frozen again;
+  //   3. a pond inside a promoted room: water conducts with water and with the floor at 1,
+  //      not at 0;
+  //   4. a pond cell (room-owned, no mixture) conducts with the mixture gas above it;
+  //   5. a ModifyCell gas add and a kModifyMixtureCellEnergy to one promoted cell in one frame:
+  //      the heat meets the post-add capacity (ONIZ drains after ModifyCell), so a
+  //      payment the old order would have clamped at 10000 K lands whole.
+  // The mixture-mixture refusal is the conduction-gate section above, unchanged.
+  printf("\n=== vftest: a promoted room conducts with its walls and its pond "
+         "(MixtureConduction) ===\n");
+  {
+    auto ledger = reinterpret_cast<int (*)(double*, int)>(
+        GetProcAddress(g_sim, "SIM_DebugEnergyLedger"));
+    Check(ledger != nullptr, "SIM_DebugEnergyLedger is exported");
+    uint16_t mcd_granite = 0, mcd_water = 0;
+    if (!Resolve(t, kGranite, "Granite", &mcd_granite)) return 1;
+    if (!Resolve(t, kWater, "Water", &mcd_water)) return 1;
+    const double c_o2 = t.At(oxygen)->specificHeatCapacity;
+    const double c_co2 = t.At(co2)->specificHeatCapacity;
+    constexpr int kMW = 5, kMCell = 1 * kMW + 1;  // (1,1) in a 5x3 Granite block
+    constexpr float kMKg = 10.0f;
+    constexpr float kMHot = 400.0f;
+    // The first temperature a cell reads strictly between its walls' 300 K and its start:
+    // the state after exactly one conduction step, whichever tick the step fell on.
+    auto first_step = [&](World& w, std::vector<uint8_t>* vis, int cell) -> float {
+      for (int i = 0; i < 6; ++i) {
+        const GameDataUpdate* u = Tick(w, vis);
+        if (u && u->temperature[cell] < kMHot - 1e-4f && u->temperature[cell] > 300.0f) {
+          return u->temperature[cell];
+        }
+      }
+      return -1.0f;
+    };
+
+    // 1. Parity.
+    sim_shutdown();
+    InitSim();
+    World pv;
+    pv.Init(kMW, 3, mcd_granite, 2000.0f, 300.0f);
+    pv.element[kMCell] = oxygen;
+    pv.mass[kMCell] = kMKg;
+    pv.temperature[kMCell] = kMHot;
+    Boot(t, pv);
+    std::vector<uint8_t> pv_visible;
+    const float t_vanilla = first_step(pv, &pv_visible, kMCell);
+
+    sim_shutdown();
+    InitSim();
+    World pp;
+    pp.Init(kMW, 3, mcd_granite, 2000.0f, 300.0f);
+    pp.element[kMCell] = vacuum;
+    pp.mass[kMCell] = 0.0f;
+    const GameDataUpdate* gp = Boot(t, pp);
+    std::vector<uint8_t> pp_visible;
+    ext::PromoteRoomMessage pp_promote{kMCell};
+    sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(pp_promote)),
+                       reinterpret_cast<const uint8_t*>(&pp_promote));
+    gp = Tick(pp, &pp_visible);
+    gp = Tick(pp, &pp_visible);
+    Check(sim_debug_room_owned(kMCell) == 1, "the parity cell's room is promoted");
+    // The books are read across the whole run, from before the gas arrives to after it has
+    // settled: a promoted cell's temperature reaches GameDataUpdate one tick after the step that
+    // moved it (the grid's own cells do not lag), so a window cut mid-run reads the mixture one
+    // step behind the walls.
+    double b[41] = {0}, a[41] = {0};
+    if (ledger) ledger(b, 41);
+    InjectGas(kMCell, oxygen, kMKg, kMHot);
+    const float t_promoted = first_step(pp, &pp_visible, kMCell);
+    printf("  first conduction step from %.1f K into 300 K Granite: vanilla %.6f K, promoted "
+           "%.6f K\n", kMHot, t_vanilla, t_promoted);
+    Check(t_vanilla > 0.0f && t_promoted > 0.0f && std::fabs(t_promoted - t_vanilla) < 1e-3f,
+          "a one-species promoted cell conducts into its walls exactly as the same cell "
+          "unpromoted does");
+
+    // 2. It keeps cooling to its walls' temperature; the books close; the tunable turns it off.
+    const float t_from = t_promoted;
+    for (int i = 0; i < 12; ++i) gp = Tick(pp, &pp_visible);
+    if (ledger) ledger(a, 41);
+    const float t_to = gp ? gp->temperature[kMCell] : 0.0f;
+    const double mix_kg = sim_debug_gas_mass(kMCell, oxygen);
+    printf("  the promoted cell holds %.4f kg O2 (injected %.1f)\n", mix_kg, kMKg);
+    const double mix_loss = mix_kg * c_o2 * (static_cast<double>(kMHot) - t_to);
+    const double grid_gain = a[0] - b[0];
+    const double emitted = a[29] - b[29];
+    printf("  settled: mixture %.1f -> %.4f K (%.4f after the first step), lost %.3f kJ; grid "
+           "gained %.3f kJ; emitted %+.3f kJ\n", kMHot, t_to, t_from, mix_loss, grid_gain, emitted);
+    Check(t_to < t_from - 1.0f, "the promoted cell keeps cooling into its Granite walls");
+    Check(std::fabs(grid_gain - mix_loss) <= 0.005 * mix_loss + 0.5,
+          "what the mixture lost, the walls gained: energy is conserved across the boundary");
+    Check(std::fabs(emitted - grid_gain) <= 0.005 * std::fabs(grid_gain) + 0.5,
+          "and the ledger books the crossing as emittedenergy, the grid side's gain");
+    Check(SetTunableInt("MixtureConduction", 0), "MixtureConduction set to 0");
+    gp = Tick(pp, &pp_visible);
+    const float t_off = gp ? gp->temperature[kMCell] : 0.0f;
+    gp = Tick(pp, &pp_visible);
+    gp = Tick(pp, &pp_visible);
+    Check(gp && gp->temperature[kMCell] == t_off,
+          "at MixtureConduction 0 the promoted cell is frozen again, as before conduction");
+    Check(SetTunableInt("MixtureConduction", 1), "MixtureConduction set back to 1");
+
+    // 3. A pond inside a promoted room: two full water cells on a Granite floor, 350 K beside
+    // 300 K, under two empty cells the room is promoted through. Full and level, so no liquid
+    // flow moves heat between them; only conduction can.
+    constexpr int kPW = 6;
+    constexpr int kPondA = 1 * kPW + 1, kPondB = 1 * kPW + 2;  // (1,1), (2,1)
+    constexpr int kFloorA = 0 * kPW + 1;                       // (1,0), under A
+    constexpr int kAirA = 2 * kPW + 1, kAirB = 2 * kPW + 2;    // (1,2), (2,2)
+    sim_shutdown();
+    InitSim();
+    World pond;
+    pond.Init(kPW, 4, mcd_granite, 2000.0f, 300.0f);
+    pond.element[kPondA] = mcd_water;
+    pond.mass[kPondA] = 1000.0f;
+    pond.temperature[kPondA] = 350.0f;
+    pond.element[kPondB] = mcd_water;
+    pond.mass[kPondB] = 1000.0f;
+    pond.element[kAirA] = vacuum;
+    pond.mass[kAirA] = 0.0f;
+    pond.element[kAirB] = vacuum;
+    pond.mass[kAirB] = 0.0f;
+    Check(SetTunableInt("MixtureConduction", 0), "MixtureConduction set to 0 for the pond");
+    const GameDataUpdate* gq = Boot(t, pond);
+    std::vector<uint8_t> pond_visible;
+    ext::PromoteRoomMessage pond_promote{kAirA};
+    sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(pond_promote)),
+                       reinterpret_cast<const uint8_t*>(&pond_promote));
+    gq = Tick(pond, &pond_visible);
+    gq = Tick(pond, &pond_visible);
+    Check(sim_debug_room_owned(kPondA) == 1 && sim_debug_room_owned(kPondB) == 1,
+          "the pond's cells are in the promoted room");
+    const float b0 = gq ? gq->temperature[kPondB] : 0.0f;
+    const float f0 = gq ? gq->temperature[kFloorA] : 0.0f;
+    gq = Tick(pond, &pond_visible);
+    gq = Tick(pond, &pond_visible);
+    Check(gq && gq->temperature[kPondB] == b0 && gq->temperature[kFloorA] == f0,
+          "at 0 a promoted pond conducts with nothing, water or floor (the pre-0.58 gap)");
+    Check(SetTunableInt("MixtureConduction", 1), "MixtureConduction set to 1 for the pond");
+    for (int i = 0; i < 3; ++i) gq = Tick(pond, &pond_visible);
+    const float b1 = gq ? gq->temperature[kPondB] : 0.0f;
+    const float f1 = gq ? gq->temperature[kFloorA] : 0.0f;
+    printf("  promoted pond, 3 ticks at 1: water B %.4f -> %.4f K, floor under A %.4f -> "
+           "%.4f K\n", b0, b1, f0, f1);
+    Check(b1 > b0 + 1e-3f, "at 1 the pond conducts water to water inside the promoted room");
+    Check(f1 > f0 + 1e-4f, "and water to its floor");
+
+    // 4. A pond cell under the mixture: water at 300 K, O2 at 400 K above it, Granite at 300 K
+    // round both, so the water can only warm from the gas.
+    constexpr int kSW = 5;
+    constexpr int kSWater = 1 * kSW + 1, kSGas = 2 * kSW + 1;  // (1,1), (1,2)
+    sim_shutdown();
+    InitSim();
+    World sw;
+    sw.Init(kSW, 4, mcd_granite, 2000.0f, 300.0f);
+    sw.element[kSWater] = mcd_water;
+    sw.mass[kSWater] = 1000.0f;
+    sw.element[kSGas] = vacuum;
+    sw.mass[kSGas] = 0.0f;
+    Check(SetTunableInt("MixtureConduction", 0), "MixtureConduction set to 0 for the pond cell");
+    const GameDataUpdate* gs = Boot(t, sw);
+    std::vector<uint8_t> sw_visible;
+    ext::PromoteRoomMessage sw_promote{kSGas};
+    sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(sw_promote)),
+                       reinterpret_cast<const uint8_t*>(&sw_promote));
+    gs = Tick(sw, &sw_visible);
+    gs = Tick(sw, &sw_visible);
+    InjectGas(kSGas, oxygen, 1.0f, kMHot);
+    gs = Tick(sw, &sw_visible);
+    gs = Tick(sw, &sw_visible);
+    const float w0 = gs ? gs->temperature[kSWater] : 0.0f;
+    const float g0 = gs ? gs->temperature[kSGas] : 0.0f;
+    gs = Tick(sw, &sw_visible);
+    gs = Tick(sw, &sw_visible);
+    Check(gs && gs->temperature[kSWater] == w0 && gs->temperature[kSGas] == g0,
+          "at 0 the mixture and the pond cell under it exchange nothing");
+    Check(SetTunableInt("MixtureConduction", 1), "MixtureConduction set to 1 for the pond cell");
+    for (int i = 0; i < 3; ++i) gs = Tick(sw, &sw_visible);
+    const float w1 = gs ? gs->temperature[kSWater] : 0.0f;
+    const float g1 = gs ? gs->temperature[kSGas] : 0.0f;
+    printf("  pond cell under 400 K O2, 3 ticks at 1: water %.5f -> %.5f K, gas %.4f -> %.4f "
+           "K\n", w0, w1, g0, g1);
+    Check(w1 > w0 && g1 < g0,
+          "at 1 a pond cell (room-owned, no mixture) and the mixture above it conduct");
+
+    // 5. Same frame: a ModifyCell gas add and a kModifyMixtureCellEnergy to one promoted cell.
+    // 1 kg O2 at 300 K, then 10 kg CO2 at 300 K and +30000 kJ together. On the add's capacity
+    // the heat is +3170 K; on the O2 alone it would be +29850 K and the 10000 K clamp would cut
+    // it. Conduction off, to measure the message alone.
+    sim_shutdown();
+    InitSim();
+    World sf;
+    sf.Init(kMW, 3, mcd_granite, 2000.0f, 300.0f);
+    sf.element[kMCell] = vacuum;
+    sf.mass[kMCell] = 0.0f;
+    Check(SetTunableInt("MixtureConduction", 0), "MixtureConduction set to 0 for the same-frame case");
+    const GameDataUpdate* gf = Boot(t, sf);
+    std::vector<uint8_t> sf_visible;
+    ext::PromoteRoomMessage sf_promote{kMCell};
+    sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(sf_promote)),
+                       reinterpret_cast<const uint8_t*>(&sf_promote));
+    gf = Tick(sf, &sf_visible);
+    gf = Tick(sf, &sf_visible);
+    InjectGas(kMCell, oxygen, 1.0f, 300.0f);
+    gf = Tick(sf, &sf_visible);
+    gf = Tick(sf, &sf_visible);
+    ModifyCellMessage sf_add{};
+    sf_add.cellIdx = kMCell;
+    sf_add.callbackIdx = -1;
+    sf_add.temperature = 300.0f;
+    sf_add.mass = 10.0f;
+    sf_add.diseaseCount = 0;
+    sf_add.elementIdx = co2;
+    sf_add.replaceType = 0;
+    sf_add.diseaseIdx = 0xFF;
+    sf_add.addSubType = 0;
+    constexpr float kSameFrameKJ = 30000.0f;
+    if (ledger) ledger(b, 41);
+    sim_handle_message(static_cast<int32_t>(SimMessageHash::ModifyCell), sizeof(sf_add),
+                       reinterpret_cast<const uint8_t*>(&sf_add));
+    ext::ModifyMixtureCellEnergyMessage sf_heat{kMCell, kSameFrameKJ};
+    sim_handle_message(ext::kModifyMixtureCellEnergy, static_cast<int>(sizeof(sf_heat)),
+                       reinterpret_cast<const uint8_t*>(&sf_heat));
+    gf = Tick(sf, &sf_visible);
+    gf = Tick(sf, &sf_visible);
+    if (ledger) ledger(a, 41);
+    const float t_sf = gf ? gf->temperature[kMCell] : 0.0f;
+    const double want_sf = 300.0 + kSameFrameKJ / (1.0 * c_o2 + 10.0 * c_co2);
+    printf("  same frame, +10 kg CO2 and +%.0f kJ: %.3f K, want %.3f K; refused %+.4f kJ\n",
+           kSameFrameKJ, t_sf, want_sf, a[12] - b[12]);
+    Check(std::fabs(t_sf - want_sf) < 0.5,
+          "heat sent with a same-frame gas add meets the capacity the add left");
+    Check(ledger && std::fabs(a[12] - b[12]) < 0.5,
+          "and none of it is clamped away (the old drain order lost it at 10000 K)");
+    Check(SetTunableInt("MixtureConduction", 1), "MixtureConduction set back to its default");
+  }
+
+  // ModifyCell is a THIRD gas-writing path into a promoted room,
+  // found live via a user's own manual save test -- CO2Manager.SpawnBreath (a dupe's
   // exhaled CO2 puff) calls SimMessages.ModifyMass, which just calls ModifyCell directly,
   // not through ElementEmitter/MassEmission at all. Same Granite-island geometry as the
   // emission test above, same reasoning.
@@ -2813,6 +3820,10 @@ int main(int argc, char** argv) {
   // A's three neighbours are granite, oxygen, granite. Three arms, each on a fresh sim:
   // vanilla (proves the geometry really reaches the deleting tail), the policy on the same
   // add, and the policy on an add that is NOT blocked (must stay vanilla).
+  // This section measures another mechanism in a promoted cell that sits in Granite at a
+  // different temperature; the cell would also conduct with its walls, so
+  // MixtureConduction is off for it and back on after it.
+  Check(SetTunableInt("MixtureConduction", 0), "MixtureConduction off for this section");
   printf("\n=== vftest: a blocked ModifyCell gas add mixes instead of deleting "
          "(kSetBlockedGasAddPolicy) ===\n");
   {
@@ -2946,6 +3957,103 @@ int main(int argc, char** argv) {
     Check(gb && gb->elementIdx[kBA] == co2 && std::fabs(gb->mass[kBA] - 0.3f) < 1e-4f &&
               gb->elementIdx[kBB] == oxygen,
           "and it lands in vanilla's grid exactly as Klei's merge does: A is CO2 at 0.3 kg");
+
+    // SIM_PromoteRoomWithGas. Seen in a live campfire test: under the policy, a
+    // gram of hot CO2 sent into one cell of an all-oxygen room is NOT blocked -- DisplaceGas moves
+    // the cell's whole oxygen into the next oxygen cell -- so the cell becomes the gram at the
+    // flame's temperature. Promoting first makes the same add mix. Geometry: a four-cell oxygen
+    // room (row 1, x 1..4) walled in granite, the hot add into x 2. Two arms on fresh sims, both
+    // with the policy on: without the export (the eviction it exists to stop), and with it.
+    constexpr int kRA = 1 * kBW + 1, kRX = 1 * kBW + 2, kRD = 1 * kBW + 4;
+    constexpr float kRoomO2 = 0.08f, kHotKg = 0.001f, kHotK = 5000.0f;
+    auto make_room = [&](World* w) {
+      w->Init(kBW, 3, mc_granite, 2000.0f, 294.0f);
+      for (int c = kRA; c <= kRD; ++c) {
+        w->element[c] = oxygen;
+        w->mass[c] = kRoomO2;
+      }
+    };
+    auto add_hot = [&](int32_t cell) {
+      ModifyCellMessage mc{};
+      mc.cellIdx = cell;
+      mc.callbackIdx = -1;
+      mc.temperature = kHotK;
+      mc.mass = kHotKg;
+      mc.elementIdx = co2;
+      mc.replaceType = 0;  // kReplaceNone
+      mc.diseaseIdx = 0xFF;
+      sim_handle_message(static_cast<int32_t>(SimMessageHash::ModifyCell), sizeof(mc),
+                         reinterpret_cast<const uint8_t*>(&mc));
+    };
+    auto room_o2 = [&]() {
+      float kg = 0.0f;
+      for (int c = kRA; c <= kRD; ++c) kg += sim_debug_gas_mass(c, oxygen);
+      return kg;
+    };
+
+    // Arm 4: the policy alone. The add is not blocked, the oxygen is evicted, nothing promotes.
+    sim_shutdown();
+    InitSim();
+    World re;
+    make_room(&re);
+    gb = Boot(t, re);
+    std::vector<uint8_t> re_visible;
+    gb = Tick(re, &re_visible);
+    set_policy(ext::kBlockedGasAddPromoteAndMix);
+    add_hot(kRX);
+    gb = Tick(re, &re_visible);
+    gb = Tick(re, &re_visible);
+    printf("    policy alone: x2 %s %.4f kg at %.1f K\n",
+           gb && gb->elementIdx[kRX] == co2 ? "CO2" : "other", gb ? gb->mass[kRX] : -1.0f,
+           gb ? gb->temperature[kRX] : -1.0f);
+    Check(sim_debug_room_owned(kRX) != 1 && gb && gb->elementIdx[kRX] == co2 &&
+              gb->mass[kRX] < 0.01f && gb->temperature[kRX] > 1000.0f,
+          "the policy alone: the hot gram is not blocked, it evicts x2's 80 g of oxygen and "
+          "takes the cell at its own temperature (the live campfire's transient)");
+
+    // Arm 5: promote first. The same add then mixes into x2's oxygen.
+    sim_shutdown();
+    InitSim();
+    World rp;
+    make_room(&rp);
+    gb = Boot(t, rp);
+    std::vector<uint8_t> rp_visible;
+    gb = Tick(rp, &rp_visible);
+    set_policy(ext::kBlockedGasAddPromoteAndMix);
+    gb = Tick(rp, &rp_visible);
+    float moved = -1.0f;
+    const int32_t first = sim_promote_room_with_gas(kRX, &moved);
+    printf("    SIM_PromoteRoomWithGas: %d, moved %.6f kg\n", first, moved);
+    Check(first == 1 && std::fabs(moved - 4.0f * kRoomO2) < 1e-5f,
+          "the export promotes the room now and reports the 0.32 kg of oxygen it absorbed");
+    Check(sim_debug_room_owned(kRA) == 1 && sim_debug_room_owned(kRD) == 1,
+          "synchronously: the whole room reads owned before any tick has run");
+    Check(std::fabs(room_o2() - 4.0f * kRoomO2) < 1e-5f &&
+              std::fabs(sim_debug_gas_mass(kRX, oxygen) - kRoomO2) < 1e-6f,
+          "every cell's oxygen is in its own mixture slot, nothing moved between cells");
+    float again = -1.0f;
+    Check(sim_promote_room_with_gas(kRX, &again) == 0 && again == 0.0f,
+          "a second call on a promoted room touches nothing and returns 0");
+    Check(sim_promote_room_with_gas(0, nullptr) == -1 && sim_promote_room_with_gas(-5, nullptr) == -1,
+          "a solid cell and an invalid cell have no room to promote (-1)");
+    add_hot(kRX);
+    gb = Tick(rp, &rp_visible);
+    gb = Tick(rp, &rp_visible);
+    {
+      const double c_o2 = t.SpecificHeat(oxygen), c_co2 = t.SpecificHeat(co2);
+      const double blend =
+          (kRoomO2 * c_o2 * 294.0 + kHotKg * c_co2 * kHotK) / (kRoomO2 * c_o2 + kHotKg * c_co2);
+      printf("    promoted first: x2 O2 %.6f CO2 %.6f kg at %.1f K (the add's blend alone %.1f K)\n",
+             sim_debug_gas_mass(kRX, oxygen), sim_debug_gas_mass(kRX, co2),
+             gb ? gb->temperature[kRX] : -1.0f, blend);
+      Check(std::fabs(room_o2() - 4.0f * kRoomO2) < 1e-5f &&
+                sim_debug_gas_mass(kRX, co2) + sim_debug_gas_mass(kRX - 1, co2) +
+                        sim_debug_gas_mass(kRX + 1, co2) + sim_debug_gas_mass(kRD, co2) >
+                    kHotKg - 1e-6f,
+            "promoted first: the add mixes -- the room keeps all its oxygen and holds the CO2");
+      Check(gb && gb->temperature[kRX] < 600.0f,
+            "and x2 lands near the m*c blend (~345 K), not at the gram's 5000 K");
+    }
   }
 
   // `ApplyMassConsumption` services a direct
@@ -2953,6 +4061,7 @@ int main(int argc, char** argv) {
   // (breathing) actually sends -- and shares `RemoveMassFromCell`'s promotion gate with
   // `StepElementConsumers` below. Same Granite-island geometry as the emission test: an
   // isolated cell so ordinary vanilla flow can't confound "how much did this message remove."
+  Check(SetTunableInt("MixtureConduction", 1), "MixtureConduction back on after it");
   printf("\n=== vftest: promoted cell redirects vanilla gas consumption into the mixture "
          "(VANILLA-REPLACEMENT items 4/5, ApplyMassConsumption) ===\n");
   sim_shutdown();
@@ -3633,6 +4742,14 @@ int main(int argc, char** argv) {
          expected_4kg);
   Check(std::fabs(pressure_4kg - expected_4kg) < expected_4kg * 0.01f,
         "SIM_GasPressure matches an independently-computed PV=nRT for a known mass/temp");
+  // The mixture cell's shared temperature, which the game's grid
+  // cannot show for a promoted cell. Same refusals as SIM_GasPressure.
+  printf("  SIM_GasTemperature: %.4f K (cell filled at %.1f K)\n", sim_gas_temperature(0),
+         kPressureTestTempK);
+  Check(std::fabs(sim_gas_temperature(0) - kPressureTestTempK) < 1e-3f,
+        "SIM_GasTemperature reads the mixture cell's shared temperature");
+  Check(sim_gas_temperature(999) == -1.0f && sim_gas_temperature(-1) == -1.0f,
+        "SIM_GasTemperature refuses a bad cell with -1, as SIM_GasPressure does");
 
   // The actual compressor/tank demonstration: doubling the mass packed into the SAME
   // fixed-volume cell should double the pressure, exactly like a real compressor concentrating
@@ -7339,11 +8456,29 @@ int main(int argc, char** argv) {
   // absent from the published table. That is the state every stream is in before anybody has
   // asked for it, and it is the state a generic client has to be able to see.
   printf("\n=== vftest: event streams -- describe and enumerate ===\n");
-  // Three since Layer C: the refusal stream plus the two liquid-payload streams,
-  // declared in that order.
-  Check(sim_ext_stream_count() == 3,
-        "this DLL declares exactly three event streams; a fourth landing without this arm "
+  // Five since combustion: the refusal stream, the two liquid-payload streams,
+  // "sim.extra_disease_consumed" and "sim.autoignition", declared in that order.
+  Check(sim_ext_stream_count() == 5,
+        "this DLL declares exactly five event streams; a sixth landing without this arm "
         "being updated should be a failing test, not a silent pass");
+  ext::ExtEventStreamDesc sd_ignition{};
+  Check(sim_ext_stream_describe(4, &sd_ignition) == 1 &&
+            strcmp(sd_ignition.name, ext::kStreamAutoIgnition) == 0 &&
+            sd_ignition.stride == static_cast<int32_t>(sizeof(ext::AutoIgnitionCandidate)) &&
+            sd_ignition.stride == 16 && sd_ignition.subscribed == 0,
+        "and the fifth is combustion's auto-ignition candidate stream, 16-byte records, "
+        "unsubscribed on a fresh sim");
+  Check(sim_ext_stream_index(ext::kStreamAutoIgnition) == 4,
+        "and it round-trips through SIM_ExtEventStreamIndex");
+  ext::ExtEventStreamDesc sd_disease{};
+  Check(sim_ext_stream_describe(3, &sd_disease) == 1 &&
+            strcmp(sd_disease.name, ext::kStreamExtraDiseaseConsumed) == 0,
+        "and the fourth is the multi-disease consumer stream, by the name the header owns");
+  Check(sd_disease.stride == static_cast<int32_t>(sizeof(ext::ExtraDiseaseConsumed)),
+        "with the declared record size, 16 -- the four int32s a germ report needs and no "
+        "mass or temperature, which ConsumedMassInfo already carries");
+  Check(sim_ext_stream_index(ext::kStreamExtraDiseaseConsumed) == 3,
+        "and it round-trips through SIM_ExtEventStreamIndex like the other three");
 
   ext::ExtEventStreamDesc sd{};
   Check(sim_ext_stream_describe(0, &sd) == 1, "stream 0 describes");
@@ -7419,12 +8554,195 @@ int main(int argc, char** argv) {
   // key list are the descriptor's real content, and the arms below assert them across a write,
   // a second write to the same element, and a clear -- because those three move `valueCount`,
   // `writes` and `keys` in three different combinations.
+  // ---- ext::kSetMultiDiseasePolicy: the two reads.
+  //
+  // Built LAST: `abi/sim_abi_ext.h` has
+  // specified both since the policy landed, while `abi/sim_ext_api.h` declared neither, so the
+  // header check saw no drift -- both halves agreed on a surface neither of them had, and the
+  // managed `OniFramework.MultiDisease` would have P/Invoked into nothing.
+  //
+  // Runs on the sim the stream arms left booted, which is a clean 8x4 oxygen world: these arms
+  // are about the EXPORTS' contract -- the slot count, the policy round-trip, and the four ways
+  // a read returns nothing -- and the slot CONTENTS are gastest's, where a real disease table
+  // and a cell holding three diseases already exist.
+  printf("\n=== vftest: multi-disease reads (kSetMultiDiseasePolicy) ===\n");
+  Check(sim_ext_multi_disease_slots() == 1,
+        "with the policy off a cell holds exactly one disease, so the export reports 1 -- and "
+        "a caller written against it needs no second code path");
+  ext::ExtCellDisease md_rows[16];
+  memset(md_rows, 0x5A, sizeof(md_rows));
+  Check(sim_ext_read_cell_diseases(0, md_rows, 16) == 0,
+        "a clean cell reads 0 diseases");
+  Check(sim_ext_read_cell_diseases(-1, md_rows, 16) == 0,
+        "a negative cell is out of range, not a crash");
+  Check(sim_ext_read_cell_diseases(8 * 4, md_rows, 16) == 0,
+        "and so is one past the last cell of the world");
+  Check(sim_ext_read_cell_diseases(0, nullptr, 0) == 0,
+        "a null buffer is legal: it counts without copying, so a caller can size one before it "
+        "has one");
+  Check(reinterpret_cast<const unsigned char*>(md_rows)[0] == 0x5A,
+        "and none of those wrote a plausible row into the buffer");
+  {
+    ext::SetMultiDiseasePolicyMessage pm{ext::kMultiDiseasePerCell};
+    sim_handle_message(ext::kSetMultiDiseasePolicy, static_cast<int>(sizeof(pm)),
+                       reinterpret_cast<const uint8_t*>(&pm));
+  }
+  Check(sim_ext_multi_disease_slots() == 1,
+        "kSetMultiDiseasePolicy is QUEUED, so the count immediately after sending is still 1");
+  Tick(md_world, &md_vis);
+  Check(sim_ext_multi_disease_slots() == ext::kDiseaseSlots,
+        "and on the next tick it reports the slot count -- read back, never compiled in, which "
+        "is what lets the constant change without a MAJOR bump");
+  Check(sim_ext_read_cell_diseases(0, md_rows, 16) == 0,
+        "the policy does not put a disease into a clean cell");
+  {
+    ext::SetMultiDiseasePolicyMessage pm{ext::kMultiDiseaseVanilla};
+    sim_handle_message(ext::kSetMultiDiseasePolicy, static_cast<int>(sizeof(pm)),
+                       reinterpret_cast<const uint8_t*>(&pm));
+  }
+  Tick(md_world, &md_vis);
+  Check(sim_ext_multi_disease_slots() == 1,
+        "and turning it off puts the count back to 1, so the session switch is a switch");
+
+  // The extra disease slots, end to end: the extra slots through `SIM_BeginSave` and `Load`, and the
+  // ORDERING gastest cannot see -- a load that lands before the policy message does, and the
+  // install at the top of the first physics frame. The slot CONTENTS are checked field by
+  // field in gastest; here the claim is the germ totals of each disease, which the inert table
+  // (disease_blob.h: no growth, no decay) makes exact, so any germ lost or doubled shows.
+  printf("\n=== vftest: multi-disease slots survive a save (kSaveVersionDiseaseSlots) ===\n");
+  {
+    int32_t element_count = 0;
+    memcpy(&element_count, t.elements.data(), 4);
+    SendRaw(SimMessageHash::Disease_CreateTable, MakeDiseaseBlob({1.0f, 2.0f}, element_count));
+    auto policy = [&](int32_t which) {
+      ext::SetMultiDiseasePolicyMessage pm{which};
+      sim_handle_message(ext::kSetMultiDiseasePolicy, static_cast<int>(sizeof(pm)),
+                         reinterpret_cast<const uint8_t*>(&pm));
+    };
+    auto load = [&](const std::vector<uint8_t>& b) {
+      sim_handle_message(static_cast<int32_t>(SimMessageHash::Load), static_cast<int>(b.size()),
+                         b.data());
+    };
+    constexpr int kCells = 8 * 4;
+    auto total = [&](int32_t idx) {
+      int64_t sum = 0;
+      for (int c = 0; c < kCells; ++c) {
+        const int32_t k = sim_ext_read_cell_diseases(c, md_rows, 16);
+        for (int32_t r = 0; r < k && r < 16; ++r) {
+          if (md_rows[r].diseaseIdx == idx) sum += md_rows[r].count;
+        }
+      }
+      return sum;
+    };
+    auto shared_cells = [&]() {
+      int shared = 0;
+      for (int c = 0; c < kCells; ++c) shared += sim_ext_read_cell_diseases(c, md_rows, 16) >= 2;
+      return shared;
+    };
+
+    const std::vector<uint8_t> clean = Save(0, 0);
+    policy(ext::kMultiDiseasePerCell);
+    Tick(md_world, &md_vis);
+    // Two neighbours, not one cell, so that the two diseases come to share cells the way a
+    // colony's do -- the pair sweep carries one into the other's cell. (A second disease
+    // named on the SAME cell takes a slot of its own too; the arm after the
+    // save checks below covers that path.)
+    const CellDiseaseModification seed[2] = {{10, 1, 0, 0, 0, 500000}, {11, 0, 0, 0, 0, 200000}};
+    for (const CellDiseaseModification& m : seed) {
+      sim_handle_message(static_cast<int32_t>(SimMessageHash::CellDiseaseModification),
+                         static_cast<int>(sizeof(m)), reinterpret_cast<const uint8_t*>(&m));
+    }
+    for (int i = 0; i < 6; ++i) Tick(md_world, &md_vis);
+    const int64_t t0 = total(0), t1 = total(1);
+    printf("  seeded: disease 0 %lld germs, disease 1 %lld, %d cell(s) holding both\n",
+           static_cast<long long>(t0), static_cast<long long>(t1), shared_cells());
+    Check(t0 == 200000 && t1 == 500000 && shared_cells() > 0,
+          "setup: two diseases seeded side by side and spread for six ticks, every germ still "
+          "counted, and some cells holding both -- the state vanilla cannot save");
+
+    const std::vector<uint8_t> blob = Save(0, 0);
+    int32_t version = 0;
+    if (blob.size() > 12) memcpy(&version, blob.data() + 8, 4);
+    Check(version == 20,  // kSaveVersionDiseaseSlots; vftest reads headers, not saveblob.h
+          "the save of that world is a v20 blob: it carries the slots past the first");
+
+    load(blob);
+    Check(shared_cells() == 0 && total(0) + total(1) < t0 + t1,
+          "policy ON: straight after Load no cell holds two diseases yet -- the load HOLDS "
+          "the extra slots rather than writing them before a frame");
+    for (int i = 0; i < 4; ++i) Tick(md_world, &md_vis);
+    Check(total(0) == t0 && total(1) == t1 && shared_cells() > 0,
+          "policy ON: by the first physics frame every germ of both diseases is back, to the "
+          "germ");
+
+    // The ordering that makes holding necessary: the policy message lands AFTER the load.
+    policy(ext::kMultiDiseaseVanilla);
+    for (int i = 0; i < 2; ++i) Tick(md_world, &md_vis);
+    load(blob);
+    policy(ext::kMultiDiseasePerCell);
+    for (int i = 0; i < 4; ++i) Tick(md_world, &md_vis);
+    Check(total(0) == t0 && total(1) == t1 && shared_cells() > 0,
+          "policy sent AFTER the Load, queued: the slots still come back whole, because the "
+          "install waits for the policy at the top of the first physics frame");
+
+    policy(ext::kMultiDiseaseVanilla);
+    for (int i = 0; i < 2; ++i) Tick(md_world, &md_vis);
+    load(blob);
+    for (int i = 0; i < 4; ++i) Tick(md_world, &md_vis);
+    Check(shared_cells() == 0 && total(0) + total(1) < t0 + t1,
+          "policy OFF throughout: the extra slots are dropped at the first physics frame, as "
+          "switching the policy off drops them, and slot 0 alone remains");
+
+    // THE GAME'S OWN GERM ADD on one cell. Klei's `ApplyDiseaseModification` relabels: a
+    // message naming a disease overwrites the cell's index and adds the counts, so the first
+    // disease's germs become the second's. Every game-side germ source (toilets, sneezes,
+    // emitter buildings) arrives this way. With the policy on, the named disease takes the
+    // slot add instead; with it off, the relabel is Klei's and stays. Found live by a
+    // multi-disease test: these checks failed with the old handler.
+    const CellDiseaseModification same_cell[2] = {{20, 0, 0, 0, 0, 400000},
+                                                  {20, 1, 0, 0, 0, 100000}};
+    auto send_same_cell = [&]() {
+      for (const CellDiseaseModification& m : same_cell) {
+        sim_handle_message(static_cast<int32_t>(SimMessageHash::CellDiseaseModification),
+                           static_cast<int>(sizeof(m)), reinterpret_cast<const uint8_t*>(&m));
+      }
+    };
+    load(clean);
+    policy(ext::kMultiDiseasePerCell);
+    for (int i = 0; i < 2; ++i) Tick(md_world, &md_vis);
+    send_same_cell();
+    for (int i = 0; i < 2; ++i) Tick(md_world, &md_vis);
+    printf("  same cell, policy on: disease 0 %lld germs, disease 1 %lld\n",
+           static_cast<long long>(total(0)), static_cast<long long>(total(1)));
+    Check(total(0) == 400000 && total(1) == 100000,
+          "policy ON: two CellDiseaseModification messages naming two diseases on ONE cell keep "
+          "both, to the germ -- the second takes a slot instead of relabelling the first");
+
+    policy(ext::kMultiDiseaseVanilla);
+    for (int i = 0; i < 2; ++i) Tick(md_world, &md_vis);
+    load(clean);
+    for (int i = 0; i < 2; ++i) Tick(md_world, &md_vis);
+    send_same_cell();
+    for (int i = 0; i < 2; ++i) Tick(md_world, &md_vis);
+    Check(total(0) == 0 && total(1) == 500000,
+          "policy OFF, the positive control: the same two messages relabel, Klei's rule -- "
+          "400000 + 100000 germs, all of them disease 1");
+
+    // Leave the sim as the sections below expect it: clean world, real table, policy off.
+    load(clean);
+    SendRaw(SimMessageHash::Disease_CreateTable, t.diseases);
+    for (int i = 0; i < 2; ++i) Tick(md_world, &md_vis);
+    Check(shared_cells() == 0 && total(0) == 0 && total(1) == 0,
+          "and the clean world is back before the next section");
+  }
+
   printf("\n=== vftest: element attributes -- describe and enumerate ===\n");
 
-  Check(sim_ext_attr_count() == 6,
-        "a fresh sim declares exactly six element attributes -- sim.molecular_mass, "
-        "sim.phase_curve, sim.liquid_density, sim.min_liquid_pressure, "
-        "sim.can_condense and sim.latent_fusion -- all registered "
+  Check(sim_ext_attr_count() == 9,
+        "a fresh sim declares exactly nine element attributes -- sim.molecular_mass, "
+        "sim.phase_curve and sim.liquid_density, sim.min_liquid_pressure and "
+        "sim.can_condense, physical latent heats' sim.latent_fusion, and combustion's "
+        "sim.autoignition_k, sim.autoignition_min_kg and sim.oxidiser -- all registered "
         "NATIVELY in World's constructor, which is why a "
         "discovery path built out of a managed-side ledger of registrations would see none at all");
 
@@ -7468,19 +8786,33 @@ int main(int argc, char** argv) {
             strcmp(ad_fusion.name, ext::kAttrLatentFusion) == 0 && ad_fusion.firstParty == 1 &&
             ad_fusion.type == ext::kExtF32 && ad_fusion.arity == 1 && ad_fusion.valueCount == 0,
         "attribute 5 is sim.latent_fusion: first-party, f32, arity 1, empty until pushed");
+  // Combustion's three, at 6..8 in declaration order, unseeded: a sim nobody has described
+  // has no fuel, which is what keeps the scan off in every offline scenario.
+  {
+    const char* const k1_names[3] = {ext::kAttrAutoIgnitionK, ext::kAttrAutoIgnitionMinKg,
+                                     ext::kAttrOxidiser};
+    for (int32_t k = 0; k < 3; ++k) {
+      ext::ExtElementAttributeDesc ad_k1{};
+      Check(sim_ext_attr_describe(6 + k, &ad_k1) == 1 && strcmp(ad_k1.name, k1_names[k]) == 0 &&
+                ad_k1.firstParty == 1 && ad_k1.type == ext::kExtF32 && ad_k1.arity == 1 &&
+                ad_k1.valueCount == 0 && sim_ext_attr_index(k1_names[k]) == 6 + k,
+            "combustion attribute describes at its index: first-party, f32, arity 1, empty");
+    }
+  }
 
   // Distinct in every field the descriptor reports, so an offset wrong by one lands on a value
   // that cannot be mistaken for the right one -- the failure mode a marshalling layer actually
   // has, and one a table of identical attributes would hide. Same discipline as the registry-metadata arm.
   const int32_t ad_a = RegisterElementAttribute("mod11.latent", ext::kExtF32, 1);
   const int32_t ad_b = RegisterElementAttribute("mod11.curve", ext::kExtI32, 3);
-  // 6 and 7: a mod's attributes land
+  // 9 and 10 since combustion (6 and 7 from physical latent heats, 5 and 6 from workstream
+  // 1): a mod's attributes land
   // after whatever the sim registered natively, so these indices move whenever the sim gains
   // one. That is exactly why a caller resolves an index by NAME through
   // SIM_ExtElementAttributeIndex instead of hardcoding it, and this arm moving is the reminder
   // rather than a break.
-  Check(ad_a == 6 && ad_b == 7, "two mod attributes register, at the next two indices");
-  Check(sim_ext_attr_count() == 8, "and the count follows them -- registration never closes");
+  Check(ad_a == 9 && ad_b == 10, "two mod attributes register, at the next two indices");
+  Check(sim_ext_attr_count() == 11, "and the count follows them -- registration never closes");
 
   Check(sim_ext_attr_describe(ad_b, &ad) == 1, "the arity-3 i32 attribute describes");
   Check(strcmp(ad.name, "mod11.curve") == 0 && ad.type == ext::kExtI32 && ad.arity == 3 &&
@@ -7882,6 +9214,63 @@ int main(int argc, char** argv) {
   // land on the same fact the arm above this one guards: the game sends `maxY = height - 1`,
   // so an 8x4 world's driving rectangle is 8x3 while its inclusive one is 8x4. A region
   // convention that changed would move both arms, from two directions.
+  // Steam Room: kPromoteRoomAbsorb promotes a room AND moves its vanilla gas into
+  // the mixture, where bare kPromoteRoom leaves it behind and the room reads empty. A fresh
+  // world that has never activated the mixture layer, so the message's own lazy activation is
+  // what builds the graph. 8x4 of oxygen at 1 kg, 300 K: 32 kg, one open room.
+  printf("\n=== vftest: kPromoteRoomAbsorb -- promote with the room's air ===\n");
+  {
+    sim_shutdown();
+    InitSim();
+    World aw;
+    aw.Init(8, 4, oxygen, 1.0f, 300.0f);
+    Boot(t, aw);
+    std::vector<uint8_t> avis;
+    Tick(aw, &avis);
+
+    OniRoomAggregate before;
+    memset(&before, 0, sizeof(before));
+    const int32_t had_room = sim_room_aggregate(9, &before);
+    printf("  before: room=%d owned=%d mixture=%.4f vanilla=%.4f (room query %d)\n",
+           before.roomId, before.owned, before.mixtureMassKg, before.vanillaMassKg, had_room);
+    Check(had_room == 0 || before.owned == 0,
+          "before the message the room is not promoted (or the world has no room graph yet)");
+
+    ext::PromoteRoomAbsorbMessage absorb{9};
+    sim_handle_message(ext::kPromoteRoomAbsorb, static_cast<int>(sizeof(absorb)),
+                       reinterpret_cast<const uint8_t*>(&absorb));
+    Tick(aw, &avis);
+
+    OniRoomAggregate after;
+    memset(&after, 0xCD, sizeof(after));
+    Check(sim_room_aggregate(9, &after) != 0, "after it, the cell is in a room the sim reports");
+    printf("  after: room=%d cells=%d owned=%d mixture=%.4f vanilla=%.4f T=%.2f\n",
+           after.roomId, after.cellCount, after.owned, after.mixtureMassKg, after.vanillaMassKg,
+           after.temperatureK);
+    Check(after.owned == 1, "kPromoteRoomAbsorb promotes the room");
+    Check(after.vanillaMassKg < 1e-4f,
+          "and leaves no gas behind in the vanilla layer (bare kPromoteRoom leaves all of it)");
+    Check(std::fabs(after.mixtureMassKg - 32.0f) < 1e-3f,
+          "the room's 32 kg of oxygen is all in the mixture: moved, not created or lost");
+    Check(std::fabs(after.temperatureK - 300.0f) < 0.01f, "and keeps its temperature");
+
+    sim_handle_message(ext::kPromoteRoomAbsorb, static_cast<int>(sizeof(absorb)),
+                       reinterpret_cast<const uint8_t*>(&absorb));
+    Tick(aw, &avis);
+    OniRoomAggregate again;
+    memset(&again, 0, sizeof(again));
+    sim_room_aggregate(9, &again);
+    Check(again.owned == 1 && std::fabs(again.mixtureMassKg - after.mixtureMassKg) < 1e-4f &&
+              again.vanillaMassKg < 1e-4f,
+          "a second kPromoteRoomAbsorb on the same room changes nothing (idempotent)");
+
+    ext::PromoteRoomAbsorbMessage bad{-5};
+    sim_handle_message(ext::kPromoteRoomAbsorb, static_cast<int>(sizeof(bad)),
+                       reinterpret_cast<const uint8_t*>(&bad));
+    Tick(aw, &avis);
+    Check(sim_debug_room_owned(9) == 1, "an invalid cell index is ignored, not a crash");
+  }
+
   printf("\n=== vftest: SIM_DebugProfile -- the live per-kernel table ===\n");
   {
     sim_shutdown();
@@ -8286,6 +9675,10 @@ int main(int argc, char** argv) {
   // HEAT can. One species, so each cell's pressure over its mass is proportional to its
   // temperature and sum(P) / sum(m) over the column tracks the oxygen's mean temperature.
   // Conduction does not run inside a promoted room, so nothing else can move that heat.
+  // This section measures another mechanism in a promoted cell that sits in Granite at a
+  // different temperature; the cell would also conduct with its walls, so
+  // MixtureConduction is off for it and back on after it.
+  Check(SetTunableInt("MixtureConduction", 0), "MixtureConduction off for this section");
   printf("\n=== vftest: a liquid added onto mixture gas does not take the gas's heat ===\n");
   sim_shutdown();
   InitSim();
@@ -8348,6 +9741,7 @@ int main(int argc, char** argv) {
   // `IsRoomOwned`. Same promoted room, but the mixture mass goes into a cell at the far end
   // that the water is not trying to enter. Under a room-promotion predicate this water would
   // freeze; under the ownership predicate it must behave exactly like the ungated world.
+  Check(SetTunableInt("MixtureConduction", 1), "MixtureConduction back on after it");
   printf("\n=== vftest: a vanilla pond inside a promoted room still flows (the gate is "
          "ownership, not promotion) ===\n");
   sim_shutdown();
@@ -10176,8 +11570,302 @@ int main(int argc, char** argv) {
           "not clamped into one that does");
   }
 
-  // Effervescence (ext::kSetEffervescence; sim/effervescence.h). Without it, supersaturated
-  // water simply stays supersaturated: nothing but a passing bubble can take gas out of it. This arm is the physics of a bottle:
+  // Odour (sim/payload_mix.h). Odour is
+  // an amount carried by GAS: it rides every gas mover, mixes between neighbouring gas cells of
+  // any gas, decays per channel and is dropped by any cell that stops carrying gas. One sealed
+  // box of ONE gas at two pressures -- oxygen at 1.5 kg a cell on the left, 0.3 kg on the right.
+  // This is a BLACK-BOX arm and it cannot attribute: its positive control (the pressure sweep's
+  // carry removed) stayed green, because vanilla's post-process shuffle swaps same-element gas
+  // cells at random and a swap carries a cell's odour whole -- so odour reaches the far side by
+  // several movers at once. What it does prove is the contract end to end through the DLL;
+  // gastest's odour/concentration arm is the one that holds each hook separately. Run three ways: with no odour at all (the vanilla
+  // control), at the sim's defaults, and with mixing and decay both switched off by message,
+  // which leaves the pressure sweep's carry as the ONLY thing that can move odour rightwards.
+  printf("\n=== vftest: odour rides the air, mixes, decays, leaves with it ===\n");
+  {
+    constexpr int kOW = 16, kOH = 8;
+    constexpr int kSplitX = 7;       // x < kSplitX starts at 1.5 kg, x >= kSplitX at 0.3 kg
+    constexpr int kBoxX1 = 12;       // the box is x 1..12; x 13 and 15 are wall
+    constexpr int kPocketX = 14, kPocketY = 3;  // one sealed vacuum cell, for the refusal
+    constexpr int kTicks = 300;      // 60 game seconds at 0.2 s a tick
+    auto oc = [](int x, int y) { return static_cast<int32_t>(y * kOW + x); };
+    enum OdourMode { kNoOdour = 0, kDefaults = 1, kTransportOnly = 2 };
+
+    struct OdourRun {
+      double total = 0.0;         // every channel, every cell
+      double right_half = 0.0;    // what reached the half that started as vacuum
+      double walls = 0.0;         // what is on granite, which must be nothing
+      int32_t refused_add = 0;    // kAddCellPropertyAmount refusals
+      int32_t refused_decay = 0;  // kSetPayloadDecay refusals
+      std::vector<uint16_t> elem;
+      std::vector<float> mass, temp;
+      bool ok = false;
+    };
+
+    auto run = [&](OdourMode mode) -> OdourRun {
+      OdourRun out;
+      sim_shutdown();
+      InitSim();
+      uint16_t og = 0, oo = 0;
+      if (!Resolve(t, simhost::kGranite, "Granite", &og)) return out;
+      if (!Resolve(t, simhost::kOxygen, "Oxygen", &oo)) return out;
+      uint16_t ovac = 0;
+      if (!Resolve(t, simhost::kVacuum, "Vacuum", &ovac)) return out;
+      const int32_t op = sim_ext_property_index(ext::kOdourProperty);
+      const int32_t dm = sim_ext_property_index(ext::kDissolvedMassProperty);
+      if (op < 0) return out;
+
+      World ow;
+      ow.Init(kOW, kOH, og, 2000.0f, 300.0f);
+      for (int y = 1; y < kOH - 1; ++y) {
+        for (int x = 1; x <= kBoxX1; ++x) {
+          ow.element[oc(x, y)] = oo;
+          ow.mass[oc(x, y)] = x < kSplitX ? 1.5f : 0.3f;
+          ow.temperature[oc(x, y)] = 300.0f;
+        }
+      }
+      ow.element[oc(kPocketX, kPocketY)] = ovac;
+      ow.mass[oc(kPocketX, kPocketY)] = 0.0f;
+      ow.temperature[oc(kPocketX, kPocketY)] = 0.0f;
+      std::vector<uint8_t> vis;
+      Boot(t, ow);
+      SubscribeStream(sim_ext_stream_index(ext::kStreamMessageRefused), true);
+
+      auto decay = [&](int32_t prop, int32_t comp, float half_life, float floor) {
+        ext::SetPayloadDecayMessage m{prop, comp, half_life, floor};
+        sim_handle_message(ext::kSetPayloadDecay, static_cast<int>(sizeof(m)),
+                           reinterpret_cast<const uint8_t*>(&m));
+      };
+      auto add = [&](int32_t c, int32_t lane, float amount) {
+        ext::AddCellPropertyAmountMessage m{c, op, lane, amount};
+        sim_handle_message(ext::kAddCellPropertyAmount, static_cast<int>(sizeof(m)),
+                           reinterpret_cast<const uint8_t*>(&m));
+      };
+      if (mode == kTransportOnly) {
+        ext::SetPayloadMixingMessage mix{op, 0.0f};
+        sim_handle_message(ext::kSetPayloadMixing, static_cast<int>(sizeof(mix)),
+                           reinterpret_cast<const uint8_t*>(&mix));
+        decay(op, ext::kPayloadDecayAllComponents, 0.0f, 0.0f);
+      }
+      if (mode != kNoOdour) {
+        add(oc(2, 3), ext::kOdourFunk, 30.0f);
+        add(oc(3, 4), ext::kOdourStink, 30.0f);
+        // Refused: rock and vacuum carry no gas, so an amount put there would be stranded.
+        add(oc(0, 0), ext::kOdourFunk, 1.0f);
+        add(oc(kPocketX, kPocketY), ext::kOdourFunk, 1.0f);
+        // Refused: a property nobody registered, a channel past the third, a NaN, and a
+        // liquid-carried property, whose conserved ledger a decay would unbalance.
+        decay(9999, 0, 10.0f, 0.0f);
+        decay(op, ext::kOdourLanes, 10.0f, 0.0f);
+        decay(op, 0, std::numeric_limits<float>::quiet_NaN(), 0.0f);
+        decay(dm, 0, 10.0f, 0.0f);
+      }
+
+      const GameDataUpdate* fr = nullptr;
+      for (int i = 0; i < kTicks; ++i) {
+        fr = Tick(ow, &vis);
+        for (const ext::ExtRefusedMessage& r : Refusals(fr)) {
+          if (r.messageId == ext::kAddCellPropertyAmount) ++out.refused_add;
+          if (r.messageId == ext::kSetPayloadDecay) ++out.refused_decay;
+        }
+      }
+      if (fr == nullptr) return out;
+      const size_t n = static_cast<size_t>(kOW * kOH);
+      out.elem.assign(fr->elementIdx, fr->elementIdx + n);
+      out.mass.assign(fr->mass, fr->mass + n);
+      out.temp.assign(fr->temperature, fr->temperature + n);
+      for (int32_t c = 0; c < kOW * kOH; ++c) {
+        double here = 0.0;
+        for (int32_t lane = 0; lane < ext::kOdourLanes; ++lane) {
+          uint32_t bits = 0;
+          if (!sim_ext_read_cell_property(c, op, lane, &bits)) return out;
+          float v = 0.0f;
+          memcpy(&v, &bits, sizeof(v));
+          here += v;
+        }
+        out.total += here;
+        if (c % kOW >= kSplitX && c % kOW <= kBoxX1) out.right_half += here;
+        if (out.elem[static_cast<size_t>(c)] == og) out.walls += here;
+      }
+      out.ok = true;
+      return out;
+    };
+
+    const OdourRun none = run(kNoOdour);
+    const OdourRun def = run(kDefaults);
+    const OdourRun carry = run(kTransportOnly);
+    Check(none.ok && def.ok && carry.ok,
+          "odour: all three runs booted, found sim.odour and read every cell back");
+
+    printf("  defaults:       total %.4f, right half %.4f, walls %.4f\n", def.total,
+           def.right_half, def.walls);
+    printf("  transport only: total %.4f, right half %.4f, walls %.4f\n", carry.total,
+           carry.right_half, carry.walls);
+
+    Check(def.elem == none.elem && def.mass == none.mass && def.temp == none.temp,
+          "ODOUR MOVES NO VANILLA FIELD: 60 units carried through 300 ticks of a draught leave "
+          "every element, mass and temperature bit-identical to the run with none");
+
+    Check(carry.right_half > 0.0,
+          "IT RIDES THE AIR: with mixing and decay both off, odour still reaches the low-pressure "
+          "half -- carried by the gas movers, the pressure sweep and vanilla's shuffle among "
+          "them. Which mover carried how much is not separable from outside; gastest's "
+          "odour/concentration arm holds each hook to account");
+    Check(std::fabs(carry.total - 60.0) < 60.0 * 1e-5,
+          "and every gas mover conserves it: 60 units in, 60 units after 300 ticks of moving "
+          "air, to 1e-5 relative");
+
+    // 60 game seconds: funk (120 s) keeps 2^-0.5, stink (300 s) keeps 2^-0.2.
+    const double expect = 30.0 * std::exp2(-60.0 / ext::kOdourDefaultHalfLifeFunk) +
+                          30.0 * std::exp2(-60.0 / ext::kOdourDefaultHalfLifeStink);
+    printf("  defaults: expected %.4f from the half-lives alone, got %.4f\n", expect, def.total);
+    Check(std::fabs(def.total - expect) < expect * 0.01,
+          "IT DECAYS AT ITS HALF-LIVES: after a minute the box holds what the two channels' "
+          "default half-lives leave, to 1% -- mixing moves it and creates none");
+
+    Check(def.walls == 0.0 && carry.walls == 0.0,
+          "nothing ends up on rock, in either run");
+    Check(def.refused_add == 2,
+          "kAddCellPropertyAmount of odour into rock and into a sealed vacuum pocket is refused "
+          "on the stream "
+          "-- neither carries gas, so the amount would be stranded");
+    Check(def.refused_decay == 4,
+          "kSetPayloadDecay is refused for an unknown property, a fourth channel, a NaN and a "
+          "liquid-carried property");
+    Check(carry.refused_decay == 4,
+          "and the decay-off message the transport-only run sent was NOT among the refusals");
+  }
+
+  // Particulate is a CONSERVED
+  // gas-carried amount whose settle target is the deposit. A burn sends its soot into its cell's
+  // air, and by the frame the add lands the steam beside it may have condensed there: a live
+  // smoke test had 16 such adds refused, 25 g gone. Now a positive add on a cell carrying
+  // no gas falls into the deposit on that cell -- liquid, vacuum or solid -- as the amount of a
+  // cell whose gas leaves it already does. What still refuses: a negative add, odour (not
+  // conserved) and a conserved property with no target. Every cell is walled in granite, so
+  // nothing moves between them and every number below is exact or one settle step's rounding.
+  {
+    constexpr int kNW = 12, kNH = 5;
+    auto nc = [](int x, int y) { return static_cast<int32_t>(y * kNW + x); };
+    const int32_t gas = nc(1, 2), vac = nc(3, 2), wet = nc(5, 2), rock = nc(6, 2);
+    const int32_t flood = nc(8, 2);  // oxygen on tick 1, water from tick 2: the rig's late add
+    const int32_t late = nc(10, 2);  // vacuum, for the add after the target is cleared
+    sim_shutdown();
+    InitSim();
+    uint16_t ng = 0, no = 0, nv = 0, nw = 0;
+    const bool resolved = Resolve(t, simhost::kGranite, "Granite", &ng) &&
+                          Resolve(t, simhost::kOxygen, "Oxygen", &no) &&
+                          Resolve(t, simhost::kVacuum, "Vacuum", &nv) &&
+                          Resolve(t, simhost::kWater, "Water", &nw);
+    const int32_t pp = sim_ext_property_index(ext::kParticulateProperty);
+    const int32_t dp = sim_ext_property_index(ext::kDepositProperty);
+    const int32_t op = sim_ext_property_index(ext::kOdourProperty);
+    Check(resolved && pp >= 0 && dp >= 0 && op >= 0,
+          "particulate fall-in: the four elements and the three properties resolve");
+    if (resolved && pp >= 0 && dp >= 0 && op >= 0) {
+      World nw_world;
+      nw_world.Init(kNW, kNH, ng, 2000.0f, 300.0f);
+      auto put = [&](int32_t c, uint16_t e, float kg, float k) {
+        nw_world.element[c] = e;
+        nw_world.mass[c] = kg;
+        nw_world.temperature[c] = k;
+      };
+      put(gas, no, 1.0f, 300.0f);
+      put(vac, nv, 0.0f, 0.0f);
+      put(wet, nw, 1000.0f, 300.0f);
+      put(flood, no, 1.0f, 300.0f);
+      put(late, nv, 0.0f, 0.0f);
+      std::vector<uint8_t> nvis;
+      Boot(t, nw_world);
+      SubscribeStream(sim_ext_stream_index(ext::kStreamMessageRefused), true);
+
+      int refused = 0;
+      auto tick = [&]() {
+        const GameDataUpdate* fr = Tick(nw_world, &nvis);
+        for (const ext::ExtRefusedMessage& r : Refusals(fr)) {
+          if (r.messageId == ext::kAddCellPropertyAmount &&
+              r.reason == ext::kExtRefusalBadTarget) {
+            ++refused;
+          }
+        }
+      };
+      auto add = [&](int32_t c, int32_t prop, float amount) {
+        ext::AddCellPropertyAmountMessage m{c, prop, ext::kParticulateSoot, amount};
+        sim_handle_message(ext::kAddCellPropertyAmount, static_cast<int>(sizeof(m)),
+                           reinterpret_cast<const uint8_t*>(&m));
+      };
+      auto read = [&](int32_t c, int32_t prop) {
+        uint32_t bits = 0;
+        float v = -1.0f;
+        if (sim_ext_read_cell_property(c, prop, ext::kParticulateSoot, &bits)) {
+          memcpy(&v, &bits, sizeof(v));
+        }
+        return v;
+      };
+
+      add(gas, pp, 1.0f);   // carried: lands in the air
+      add(vac, pp, 2.0f);   // N1: into the deposit
+      add(wet, pp, 3.0f);   // N1: into the deposit
+      add(rock, pp, 4.0f);  // N1: into the deposit
+      add(vac, pp, -1.0f);  // refused: an add aimed at the air does not draw the deposit down
+      add(vac, op, 1.0f);   // refused: odour is not conserved, it has no deposit
+      tick();
+      // The late add. The flood lands on this tick; the add is sent after it, as the rig's soot
+      // is sent a frame before the cell it was aimed at turned to water.
+      ModifyCellMessage drown{};
+      drown.cellIdx = flood;
+      drown.callbackIdx = -1;
+      drown.temperature = 300.0f;
+      drown.mass = 1000.0f;
+      drown.elementIdx = nw;
+      drown.replaceType = 1;  // kReplaceElement (sim/cellmod.h)
+      drown.diseaseIdx = 0xFF;
+      sim_handle_message(static_cast<int32_t>(SimMessageHash::ModifyCell), sizeof(drown),
+                         reinterpret_cast<const uint8_t*>(&drown));
+      tick();
+      const int refused_before_clear = refused;
+      add(flood, pp, 5.0f);
+      tick();
+      // No target: the amount would be stranded on a gasless cell, so it refuses.
+      ext::SetGasPayloadSettleMessage clear{pp, ext::kPayloadDecayAllComponents, 0.0f, 1.0f, -1};
+      sim_handle_message(ext::kSetGasPayloadSettle, static_cast<int>(sizeof(clear)),
+                         reinterpret_cast<const uint8_t*>(&clear));
+      tick();
+      add(late, pp, 6.0f);
+      // A queued message lands on the tick AFTER it is sent, and its refusal is published with
+      // that tick's frame: two ticks, so the last add has landed and been answered.
+      tick();
+      tick();
+
+      const float g_air = read(gas, pp), g_dep = read(gas, dp);
+      printf("  fall-in: gas air %.6f dep %.6f; vacuum dep %.3f, water dep %.3f, rock dep %.3f, "
+             "flooded dep %.3f, late air %.3f dep %.3f; refused %d (%d before the late add)\n",
+             g_air, g_dep, read(vac, dp), read(wet, dp), read(rock, dp), read(flood, dp),
+             read(late, pp), read(late, dp), refused, refused_before_clear);
+      Check(std::fabs(g_air + g_dep - 1.0f) < 1e-6f && g_air > 0.99f,
+            "particulate fall-in: an add on a gas cell is carried by its air (settling has moved "
+            "a sliver to the deposit, and the two still sum to the add)");
+      Check(read(vac, pp) == 0.0f && read(vac, dp) == 2.0f,
+            "particulate fall-in: a positive add on a VACUUM cell lands whole in its deposit");
+      Check(read(wet, pp) == 0.0f && read(wet, dp) == 3.0f,
+            "particulate fall-in: on a LIQUID cell, the same");
+      Check(read(rock, pp) == 0.0f && read(rock, dp) == 4.0f,
+            "particulate fall-in: on a SOLID cell, the same (the rule GasPayloadDrop uses)");
+      Check(read(flood, pp) == 0.0f && read(flood, dp) == 5.0f,
+            "particulate fall-in: an add arriving the tick after its cell flooded lands in the "
+            "deposit, not on the refusal stream (the rig's 16 lost adds)");
+      Check(refused_before_clear == 2,
+            "particulate fall-in: a negative add on vacuum and an odour add on vacuum are still "
+            "refused -- two, and no particulate add with a target among them");
+      Check(refused == 3 && read(late, pp) == 0.0f && read(late, dp) == 0.0f,
+            "particulate fall-in: with its settle target cleared, a gasless add refuses again "
+            "and moves nothing");
+    }
+  }
+
+  // Layer C3 effervescence (ext::kSetEffervescence;
+  // sim/effervescence.h). Before it, supersaturated water simply stayed supersaturated:
+  // nothing but a passing bubble could take gas out of it. This arm is the physics of a bottle:
   //
   //   A  a deep column loaded uniformly -- its SURFACE is past the threshold and its BOTTOM is
   //      not, because the water above the bottom cell presses it into holding more;
@@ -11047,9 +12735,13 @@ int main(int argc, char** argv) {
     Check(index_ok, "SIM_ExtTunableIndex finds every row by its own name, and names are unique");
     Check(live_ok, "every live value starts at the row's default");
     Check(stock_ok, "an ordinary build's defaults are the stock rows (no build-time override)");
-    Check(ceilings == 8 && no_world == 1,
-          "eight CEILING rows (max is the stock value) and one row frozen while a world exists "
-          "(SubstepSeconds)");
+    // Twelve: among them HydroSolver (default 1, range 0..1), which can only be lowered, to H1;
+    // MixtureCondensation (default 1, range 0..1), which can only be switched off; and
+    // MixtureConduction and FlowKeepInflow, the same shape.
+    Check(ceilings == 12 && no_world == 1,
+          "twelve CEILING rows (max is the stock value; the ninth is HydroSolver, the tenth "
+          "MixtureCondensation, the eleventh MixtureConduction, the twelfth FlowKeepInflow) "
+          "and one row frozen while a world exists (SubstepSeconds)");
     OniExtTunableDesc untouched{};
     untouched.type = 0x5A5A5A5A;
     uint64_t untouched_bits = 0x5A5A5A5A5A5A5A5Aull;
@@ -11611,11 +13303,586 @@ int main(int argc, char** argv) {
               memcmp(tex0.data() + probe, tex1.data() + probe, 4) != 0,
           "Texture: FillAlphaScale changes the liquid texture a water cell publishes");
 
+    // hydrostatics, phase H3: the two readers, through the DLL. A 1-wide granite well at
+    // x = 4 holds five full water cells (game rows 1..5), so nothing can flow and the column
+    // stays put. With HydrostaticsEnabled on, the floor cell reads 5 cells of head and the
+    // surface stands at row 6.0; with it off -- before the switch and after the reset -- both
+    // readers report nothing, so a field frozen at switch-off is never read as live.
+    {
+      auto copy_p = reinterpret_cast<int32_t (*)(float*, int32_t)>(
+          GetProcAddress(g_sim, "SIM_ExtCopyHydroPressure"));
+      auto probe = reinterpret_cast<int32_t (*)(int32_t, OniHydroProbe*)>(
+          GetProcAddress(g_sim, "SIM_ExtHydroProbe"));
+      Check(copy_p != nullptr && probe != nullptr,
+            "H3: SIM_ExtCopyHydroPressure and SIM_ExtHydroProbe are exported");
+      if (copy_p != nullptr && probe != nullptr) {
+        constexpr int kS = 9;
+        auto well = [&]() {
+          World w = boxed(kS, vacuum, 0.0f, 300.0f);
+          for (int y = 1; y <= 6; ++y) {
+            for (int x : {3, 5}) {
+              w.element[y * kS + x] = tn_granite;
+              w.mass[y * kS + x] = 1000.0f;
+            }
+          }
+          for (int y = 1; y <= 5; ++y) {
+            w.element[y * kS + 4] = tn_water;
+            w.mass[y * kS + 4] = 1000.0f;
+          }
+          return w;
+        };
+        const int32_t floor_cell = 1 * kS + 4;
+        const int32_t cells = kS * kS;
+        std::vector<float> field(static_cast<size_t>(cells), 7.0f);
+        auto nonzero = [&]() {
+          int k = 0;
+          for (float v : field) k += v != 0.0f ? 1 : 0;
+          return k;
+        };
+
+        // Off: the size is reported, the copy is zeros, the probe says no.
+        fresh();
+        World w = well();
+        Boot(t, w);
+        std::vector<uint8_t> vis(w.Count(), 1);
+        for (int i = 0; i < 3; ++i) Tick(w, &vis);
+        OniHydroProbe pr{};
+        pr.pressurePa = 7.0f;
+        Check(copy_p(nullptr, 0) == cells && copy_p(field.data(), cells) == cells &&
+                  nonzero() == 0 && probe(floor_cell, &pr) == 0 && pr.pressurePa == 0.0f,
+              "H3: with the mode off the copy is all zeros and the probe reports no segment");
+
+        // On.
+        fresh();
+        set(id("HydrostaticsEnabled"), 1);
+        w = well();
+        Boot(t, w);
+        for (int i = 0; i < 3; ++i) Tick(w, &vis);
+        std::fill(field.begin(), field.end(), 7.0f);
+        copy_p(field.data(), cells);
+        const int32_t got = probe(floor_cell, &pr);
+        const double want = 5000.0 * 9.80665;
+        printf("  H3 on: floor copy %.1f Pa, probe %d -> %.1f Pa, surface %.4f, confined %d, "
+               "%d cells (want %.1f Pa, 6.0, 0, 5)\n",
+               static_cast<double>(field[static_cast<size_t>(floor_cell)]), got,
+               static_cast<double>(pr.pressurePa), static_cast<double>(pr.surfaceLevel),
+               pr.confined, pr.segmentCells, want);
+        Check(std::fabs(field[static_cast<size_t>(floor_cell)] - want) / want < 1e-4 &&
+                  field[static_cast<size_t>(6 * kS + 4)] == 0.0f &&
+                  field[static_cast<size_t>(1 * kS + 1)] == 0.0f,
+              "H3: the copy reads 5 cells of head at the floor and 0 above the water and in gas");
+        Check(got == 1 && pr.pressurePa == field[static_cast<size_t>(floor_cell)] &&
+                  std::fabs(pr.surfaceLevel - 6.0f) < 1e-4f && pr.confined == 0 &&
+                  pr.segmentCells == 5,
+              "H3: the probe agrees with the copy and reads surface 6.0, free, 5 cells");
+        // The shared local rule (FizzLocalAt): the cap above the well is vacuum walled by
+        // granite, so the floor centre carries 4.5 cells of water and nothing from a gas.
+        const double want_local = 4500.0 * 9.80665;
+        printf("  H3 on: probe local %.1f Pa (want %.1f), cap %d (want %d)\n",
+               static_cast<double>(pr.localPa), want_local, pr.capKind, ONI_FIZZ_CAP_VACUUM);
+        Check(std::fabs(pr.localPa - want_local) / want_local < 1e-4 &&
+                  pr.capKind == ONI_FIZZ_CAP_VACUUM,
+              "H3: the probe's local pressure is the shared rule's: 4.5 cells under a vacuum cap");
+        Check(probe(cells, &pr) == 0 && probe(-1, &pr) == 0 && probe(floor_cell, nullptr) == -1,
+              "H3: the probe refuses an invalid cell (0) and a null out (-1)");
+
+        // Switched off again: the field is still sized and still holds the last pass, and
+        // neither reader may return it.
+        reset();
+        Tick(w, &vis);
+        std::fill(field.begin(), field.end(), 7.0f);
+        copy_p(field.data(), cells);
+        Check(nonzero() == 0 && probe(floor_cell, &pr) == 0,
+              "H3: after the switch goes back off both readers report nothing, not a stale field");
+      }
+    }
+
     reset();
     printf("  NOT covered by a positive control here, each for its reason: ConductionTileShift "
            "(perf only: no observable behaviour by design); the Fizz group (effervescence is off "
            "unless configured, so its rows need the effervescence arm's setup; covered by the "
            "framework's live arms)\n");
+  }
+
+  // MIXTURE STIRRING. MixPair moves a species only on its
+  // partial-pressure difference, so a hot thin cell beside a cold dense one at equal pressure
+  // exchanged nothing (a live campfire's plume, a live sprinkler test's 576 K bulb). The stir trades the share
+  // s = 1 - exp(-k dt) of every species both ways, the energy riding with the mass. Each arm on a
+  // fresh sim, in a Granite block, its hollow promoted before the gas arrives; MixtureConduction
+  // is off for (a)-(g) so the walls take nothing, and on for (h), whose hot cell touches no wall.
+  // Temperatures are read once the run has settled: a promoted cell reaches GameDataUpdate one
+  // tick after the step that moved it.
+  //   (a) the equal-pressure pair converges monotonically; species mass and energy conserved;
+  //   (b) a uniform room is a bit-exact no-op and goes to sleep;
+  //   (c) the pressure gate: a pair at ratio 1.3 is not stirred, one at 1.1 is (MixPair off);
+  //   (d) a pond cell is never given slots and keeps its temperature;
+  //   (e) a side whose eight slots are full refuses the ninth species, and mass is conserved;
+  //   (f) the gas payload rides the stir: the soot total is exact and the empty side fills;
+  //   (g) RoomStirRate 0: the pair of (a) stays exactly where it is (no stir);
+  //   (h) a room that fell asleep with a hot centre at k = 0 is woken and evened out at k > 0.
+  // NOT covered here: a cell carrying both a vanilla PhaseEntry gas and slots inside a promoted
+  // room (promotion absorbs the vanilla gas, so no message builds one); StirPair's heat capacity
+  // over both layers is the same expression as MixPair's settle, which the blocked-gas arm covers.
+  printf("\n=== vftest: mixture stirring (RoomStirRate) ===\n");
+  {
+    uint16_t st_granite = 0, st_water = 0;
+    if (!Resolve(t, kGranite, "Granite", &st_granite)) return 1;
+    if (!Resolve(t, kWater, "Water", &st_water)) return 1;
+    const double c_o2 = t.At(oxygen)->specificHeatCapacity;
+    const double m_o2 = t.At(oxygen)->molarMass;
+    Check(SetTunableInt("MixtureConduction", 0), "MixtureConduction off for arms (a)-(g)");
+
+    // A W x H Granite block whose `hollow` cells are vacuum, promoted through hollow[0] and
+    // ticked twice so the promotion has landed before anything is injected.
+    auto boot_hollow = [&](World& w, int W, int H, const std::vector<int>& hollow,
+                           std::vector<uint8_t>* vis) {
+      sim_shutdown();
+      InitSim();
+      w.Init(W, H, st_granite, 2000.0f, 300.0f);
+      for (int c : hollow) {
+        w.element[static_cast<size_t>(c)] = vacuum;
+        w.mass[static_cast<size_t>(c)] = 0.0f;
+      }
+      Boot(t, w);
+      ext::PromoteRoomMessage promote{hollow[0]};
+      sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(promote)),
+                         reinterpret_cast<const uint8_t*>(&promote));
+      Tick(w, vis);
+      Tick(w, vis);
+      return sim_debug_room_owned(hollow[0]) == 1;
+    };
+    auto awake = [&](int cell) {
+      OniRoomAggregate agg{};
+      return sim_room_aggregate(cell, &agg) != 0 ? agg.awakeCount : -1;
+    };
+
+    // (a) and (g). A 1x2 hollow at (1,1)-(2,1) of a 4x4 block: 1 kg O2 at 300 K beside 0.1 kg at
+    // 3000 K, equal pressure (m*T is 300 on both sides). Mixed: 0.55 kg each at 6000/11 K.
+    constexpr int kSW = 4;
+    const int a_cell = 1 * kSW + 1, b_cell = 1 * kSW + 2;
+    const double want_t = (1.0 * 300.0 + 0.1 * 3000.0) / 1.1;
+    for (int arm = 0; arm < 2; ++arm) {
+      const bool off = arm == 1;
+      if (off) Check(SetTunableFloat("RoomStirRate", 0.0f), "(g) RoomStirRate set to 0");
+      World w;
+      std::vector<uint8_t> vis;
+      Check(boot_hollow(w, kSW, 4, {a_cell, b_cell}, &vis), "(a) the pair's room is promoted");
+      InjectGas(a_cell, oxygen, 1.0f, 300.0f);
+      InjectGas(b_cell, oxygen, 0.1f, 3000.0f);
+      // Four ticks: the injection lands on the first, and a promoted cell's temperature is
+      // published one tick after that.
+      const GameDataUpdate* u = nullptr;
+      for (int i = 0; i < 4; ++i) u = Tick(w, &vis);
+      const float ta0 = u ? u->temperature[a_cell] : 0.0f;
+      const float tb0 = u ? u->temperature[b_cell] : 0.0f;
+      if (off) {
+        for (int i = 0; i < 20; ++i) u = Tick(w, &vis);
+        Check(ta0 == 300.0f && tb0 == 3000.0f && u && u->temperature[a_cell] == ta0 &&
+                  u->temperature[b_cell] == tb0 &&
+                  sim_debug_gas_mass(a_cell, oxygen) == 1.0f &&
+                  sim_debug_gas_mass(b_cell, oxygen) == 0.1f,
+              "(g) at RoomStirRate 0 the equal-pressure pair exchanges nothing, as on 0.58");
+        Check(SetTunableFloat("RoomStirRate", 0.33f), "(g) RoomStirRate set back to 0.33");
+        break;
+      }
+      bool monotonic = true;
+      float gap = tb0 - ta0;
+      for (int i = 0; i < 400; ++i) {
+        u = Tick(w, &vis);
+        if (!u) break;
+        const float g2 = u->temperature[b_cell] - u->temperature[a_cell];
+        if (g2 > gap + 1e-3f || g2 < -1e-3f) monotonic = false;
+        gap = g2;
+      }
+      const double ma = sim_debug_gas_mass(a_cell, oxygen);
+      const double mb = sim_debug_gas_mass(b_cell, oxygen);
+      const double ta = u ? u->temperature[a_cell] : 0.0;
+      const double tb = u ? u->temperature[b_cell] : 0.0;
+      const double e0 = (1.0 * 300.0 + 0.1 * 3000.0) * c_o2;
+      const double e1 = (ma * ta + mb * tb) * c_o2;
+      printf("  (a) start %.2f / %.2f K; after 400 ticks %.4f kg at %.4f K / %.4f kg at %.4f K "
+             "(want 0.55 at %.4f); energy %.6f -> %.6f kJ\n",
+             ta0, tb0, ma, ta, mb, tb, want_t, e0, e1);
+      Check(ta0 > 300.0f && tb0 < 3000.0f && tb0 > ta0,
+            "(a) four ticks in, the stir has started closing the gap from 300 K / 3000 K");
+      Check(monotonic, "(a) the temperature gap closes monotonically, never overshooting");
+      Check(std::fabs(ta - want_t) < 0.05 && std::fabs(tb - want_t) < 0.05,
+            "(a) both cells settle at the mixed temperature");
+      Check(std::fabs(ma - 0.55) < 1e-3 && std::fabs(mb - 0.55) < 1e-3,
+            "(a) and at equal density, so the pressures never moved");
+      Check(std::fabs((ma + mb) - 1.1) <= 1.1e-6, "(a) the species' mass is conserved");
+      Check(std::fabs(e1 - e0) <= 1e-5 * e0, "(a) the energy is conserved");
+      for (int i = 0; i < 10; ++i) Tick(w, &vis);
+      Check(awake(a_cell) == 0, "(a) the settled pair goes to sleep");
+    }
+
+    // (b) A uniform 1x3 room: a bit-exact no-op, then asleep.
+    {
+      World w;
+      std::vector<uint8_t> vis;
+      const int c0 = 1 * 5 + 1, c1 = c0 + 1, c2 = c0 + 2;
+      Check(boot_hollow(w, 5, 4, {c0, c1, c2}, &vis), "(b) the uniform room is promoted");
+      for (int c : {c0, c1, c2}) InjectGas(c, oxygen, 1.0f, 300.0f);
+      const GameDataUpdate* u = nullptr;
+      for (int i = 0; i < 30; ++i) u = Tick(w, &vis);
+      bool exact = u != nullptr;
+      for (int c : {c0, c1, c2}) {
+        exact = exact && u->temperature[c] == 300.0f && sim_debug_gas_mass(c, oxygen) == 1.0f;
+      }
+      Check(exact, "(b) a uniform room is untouched, bit for bit");
+      Check(awake(c0) == 0, "(b) and it sleeps");
+    }
+
+    // (c) The pressure gate, with MixPair off (RoomMixingRate 0) so only the stir can act.
+    Check(SetTunableFloat("RoomMixingRate", 0.0f), "(c) RoomMixingRate set to 0");
+    for (const float cold_kg : {1.3f, 1.1f}) {
+      World w;
+      std::vector<uint8_t> vis;
+      Check(boot_hollow(w, kSW, 4, {a_cell, b_cell}, &vis), "(c) the pair's room is promoted");
+      InjectGas(a_cell, oxygen, cold_kg, 300.0f);
+      InjectGas(b_cell, oxygen, 0.1f, 3000.0f);
+      const GameDataUpdate* u = nullptr;
+      for (int i = 0; i < 20; ++i) u = Tick(w, &vis);
+      const bool frozen = u && u->temperature[b_cell] == 3000.0f &&
+                          sim_debug_gas_mass(a_cell, oxygen) == cold_kg;
+      if (cold_kg > 1.2f) {
+        Check(frozen, "(c) a pair at pressure ratio 1.3 is flow, not stirred");
+      } else {
+        Check(!frozen && u && u->temperature[b_cell] < 2900.0f,
+              "(c) the same pair at ratio 1.1 is stirred");
+      }
+    }
+    Check(SetTunableFloat("RoomMixingRate", 0.2f), "(c) RoomMixingRate set back to 0.2");
+
+    // (d) A pond cell under hot gas: (1,1) water, (1,2) O2 at 3000 K, one room.
+    {
+      World w;
+      std::vector<uint8_t> vis;
+      const int pond = 1 * kSW + 1, above = 2 * kSW + 1;
+      sim_shutdown();
+      InitSim();
+      w.Init(kSW, 5, st_granite, 2000.0f, 300.0f);
+      w.element[static_cast<size_t>(pond)] = st_water;
+      w.mass[static_cast<size_t>(pond)] = 1000.0f;
+      w.element[static_cast<size_t>(above)] = vacuum;
+      w.mass[static_cast<size_t>(above)] = 0.0f;
+      Boot(t, w);
+      ext::PromoteRoomMessage promote{above};
+      sim_handle_message(ext::kPromoteRoom, static_cast<int>(sizeof(promote)),
+                         reinterpret_cast<const uint8_t*>(&promote));
+      Tick(w, &vis);
+      Tick(w, &vis);
+      InjectGas(above, oxygen, 0.1f, 3000.0f);
+      const GameDataUpdate* u = nullptr;
+      for (int i = 0; i < 30; ++i) u = Tick(w, &vis);
+      Check(sim_debug_gas_mass(pond, oxygen) == 0.0f && u && u->temperature[pond] == 300.0f,
+            "(d) a pond cell is given no slots and keeps its temperature");
+    }
+
+    // (e) Full slots: cell a holds eight gas species that are not O2, cell b only O2 at the
+    // same moles, so the pair is inside the pressure gate. O2 cannot enter a; mass is conserved
+    // per species. MixtureCondensation is off so no species condenses out of the count.
+    {
+      std::vector<uint16_t> gases;
+      for (int32_t i = 0; i < t.count && gases.size() < 8; ++i) {
+        const auto* e = t.At(i);
+        if ((e->state & 3) != 1 || i == oxygen || !(e->molarMass > 0.0f)) continue;
+        gases.push_back(static_cast<uint16_t>(i));
+      }
+      Check(gases.size() == 8, "(e) eight gas species besides O2 are in the table");
+      Check(SetTunableInt("MixtureCondensation", 0), "(e) MixtureCondensation off");
+      World w;
+      std::vector<uint8_t> vis;
+      Check(boot_hollow(w, kSW, 4, {a_cell, b_cell}, &vis), "(e) the pair's room is promoted");
+      double moles = 0.0;
+      for (uint16_t sp : gases) {
+        InjectGas(a_cell, sp, 0.1f, 600.0f);
+        moles += 0.1 / t.At(sp)->molarMass;
+      }
+      InjectGas(b_cell, oxygen, static_cast<float>(moles * m_o2), 550.0f);  // ratio 1.09
+      // The injections are queued and land on the next tick; count from after they have.
+      Tick(w, &vis);
+      Tick(w, &vis);
+      std::vector<double> before;
+      for (uint16_t sp : gases) {
+        before.push_back(sim_debug_gas_mass(a_cell, sp) + sim_debug_gas_mass(b_cell, sp));
+      }
+      const double o2_before = sim_debug_gas_mass(b_cell, oxygen);
+      for (int i = 0; i < 60; ++i) Tick(w, &vis);
+      bool conserved = true;
+      for (size_t k = 0; k < gases.size(); ++k) {
+        const double now = sim_debug_gas_mass(a_cell, gases[k]) +
+                           sim_debug_gas_mass(b_cell, gases[k]);
+        if (std::fabs(now - before[k]) > 1e-6) {
+          conserved = false;
+          printf("  (e) species %u: %.9f -> %.9f kg\n", static_cast<unsigned>(gases[k]),
+                 before[k], now);
+        }
+      }
+      const double o2_now = sim_debug_gas_mass(a_cell, oxygen) +
+                            sim_debug_gas_mass(b_cell, oxygen);
+      Check(sim_debug_gas_mass(a_cell, oxygen) == 0.0f,
+            "(e) O2 finds no free slot in the full cell and stays out");
+      Check(conserved && std::fabs(o2_now - o2_before) <= 1e-6,
+            "(e) every species' mass is conserved across the pair");
+      Check(SetTunableInt("MixtureCondensation", 1), "(e) MixtureCondensation back on");
+    }
+
+    // (f) The payload: soot in the hot cell of (a)'s pair. MixPair moves no gas payload, so soot
+    // reaching the cold cell is the stir's. Air plus deposit over both cells is the total.
+    {
+      const int32_t pp = sim_ext_property_index(ext::kParticulateProperty);
+      const int32_t dp = sim_ext_property_index(ext::kDepositProperty);
+      Check(pp >= 0 && dp >= 0, "(f) the particulate and deposit properties resolve");
+      World w;
+      std::vector<uint8_t> vis;
+      Check(boot_hollow(w, kSW, 4, {a_cell, b_cell}, &vis), "(f) the pair's room is promoted");
+      InjectGas(a_cell, oxygen, 1.0f, 300.0f);
+      InjectGas(b_cell, oxygen, 0.1f, 3000.0f);
+      Tick(w, &vis);
+      ext::AddCellPropertyAmountMessage add{b_cell, pp, ext::kParticulateSoot, 1.0f};
+      sim_handle_message(ext::kAddCellPropertyAmount, static_cast<int>(sizeof(add)),
+                         reinterpret_cast<const uint8_t*>(&add));
+      auto read = [&](int32_t c, int32_t prop) {
+        uint32_t bits = 0;
+        float v = 0.0f;
+        if (sim_ext_read_cell_property(c, prop, ext::kParticulateSoot, &bits)) {
+          memcpy(&v, &bits, sizeof(v));
+        }
+        return static_cast<double>(v);
+      };
+      auto total = [&]() {
+        return read(a_cell, pp) + read(b_cell, pp) + read(a_cell, dp) + read(b_cell, dp);
+      };
+      Tick(w, &vis);
+      const double soot0 = total();
+      for (int i = 0; i < 60; ++i) Tick(w, &vis);
+      const double soot1 = total();
+      printf("  (f) soot %.7f -> %.7f; cold cell's air %.6f\n", soot0, soot1, read(a_cell, pp));
+      Check(std::fabs(soot0 - 1.0) <= 1e-6 && std::fabs(soot1 - soot0) <= 1e-6,
+            "(f) the soot total is conserved through the stir");
+      Check(read(a_cell, pp) > 0.01, "(f) and the stir carries soot into the cold cell");
+    }
+
+    // (h) A 3x3 room at (1,1)-(3,3) of a 5x5 block, conduction ON: eight 1 kg O2 cells at 300 K
+    // round a 0.1 kg centre at 3000 K that touches no wall (equal pressure everywhere). At
+    // RoomStirRate 0 the room sleeps with its centre hot, which is the sprinkler test's bulb; raised
+    // to 0.33 the stir must wake it and even it out to 2700/8.1 K.
+    Check(SetTunableInt("MixtureConduction", 1), "(h) MixtureConduction back on");
+    {
+      Check(SetTunableFloat("RoomStirRate", 0.0f), "(h) RoomStirRate set to 0");
+      World w;
+      std::vector<uint8_t> vis;
+      std::vector<int> room;
+      for (int y = 1; y <= 3; ++y) {
+        for (int x = 1; x <= 3; ++x) room.push_back(y * 5 + x);
+      }
+      const int centre = 2 * 5 + 2;
+      Check(boot_hollow(w, 5, 5, room, &vis), "(h) the 3x3 room is promoted");
+      for (int c : room) {
+        if (c == centre) InjectGas(c, oxygen, 0.1f, 3000.0f);
+        else InjectGas(c, oxygen, 1.0f, 300.0f);
+      }
+      const GameDataUpdate* u = nullptr;
+      for (int i = 0; i < 20; ++i) u = Tick(w, &vis);
+      Check(awake(centre) == 0 && u && u->temperature[centre] == 3000.0f,
+            "(h) at RoomStirRate 0 the room sleeps with its centre at 3000 K (the 0.58 gap)");
+      Check(SetTunableFloat("RoomStirRate", 0.33f), "(h) RoomStirRate set back to 0.33");
+      for (int i = 0; i < 3; ++i) u = Tick(w, &vis);
+      Check(awake(centre) > 0 && u && u->temperature[centre] < 3000.0f,
+            "(h) the stir wakes the sleeping room and the centre starts to cool");
+      // The walls conduct, so the room ends nearer their 300 K than at the sealed 2700/8.1 K;
+      // what the stir owes is a room at ONE temperature, its spread.
+      for (int i = 0; i < 1000; ++i) u = Tick(w, &vis);
+      float lo = 1e9f, hi = 0.0f;
+      for (int c : room) {
+        lo = std::min(lo, u->temperature[c]);
+        hi = std::max(hi, u->temperature[c]);
+      }
+      printf("  (h) after 1000 ticks the room spans %.4f-%.4f K; %d awake\n", lo, hi,
+             awake(centre));
+      Check(hi - lo < 1.0f, "(h) the room evens out to one temperature");
+    }
+    // (i) A DRAW WAKES THE ROOM. A 2x2 chamber at (1,1)-(2,2) of a 4x4 block, 1 kg O2 a cell,
+    // left to fall asleep; then three cells are drawn empty the way Mod 1's vent draws
+    // (kConvertToVanillaMass, then kRemoveVanillaMass). ApplyConvertToVanillaMass used to leave
+    // them asleep -- RemoveSpecies marks a cell dirty and nothing more -- so MixRoomPooled kept
+    // skipping the room and the fourth cell never moved: a live airlock test held
+    // one chamber cell at 79.205 kPa beside three empty ones for 60 s.
+    // Twice: once through the vent's two messages, once through MassConsumption, the path a
+    // building's consume message and ElementConsumer take (RemoveMassFromCell), which had the
+    // same gap. Conduction off and the gas at the walls' 300 K, so nothing but the draw can wake it.
+    Check(SetTunableInt("MixtureConduction", 0), "(i) MixtureConduction off");
+    for (int via = 0; via < 2; ++via) {
+      const char* how = via == 0 ? "ConvertToVanillaMass" : "MassConsumption";
+      World w;
+      std::vector<uint8_t> vis;
+      const int c00 = 1 * 4 + 1, c10 = 1 * 4 + 2, c01 = 2 * 4 + 1, c11 = 2 * 4 + 2;
+      const std::vector<int> chamber{c00, c10, c01, c11};
+      Check(boot_hollow(w, 4, 4, chamber, &vis), (std::string("(i) ") + how + ": the 2x2 chamber is promoted").c_str());
+      for (int c : chamber) InjectGas(c, oxygen, 1.0f, 300.0f);
+      for (int i = 0; i < 40; ++i) Tick(w, &vis);
+      Check(awake(c00) == 0, (std::string("(i) ") + how + ": the uniform chamber falls asleep first (the precondition)").c_str());
+      for (int c : {c00, c10, c01}) {
+        const float kg = sim_debug_gas_mass(c, oxygen);
+        if (via == 0) {
+          ext::ConvertToVanillaMassMessage out{c, oxygen, kg, 300.0f};
+          sim_handle_message(ext::kConvertToVanillaMass, static_cast<int>(sizeof(out)),
+                             reinterpret_cast<const uint8_t*>(&out));
+          ext::RemoveVanillaMassMessage drain{c, kg};
+          sim_handle_message(ext::kRemoveVanillaMass, static_cast<int>(sizeof(drain)),
+                             reinterpret_cast<const uint8_t*>(&drain));
+        } else {
+          // A one-cell rectangle (width = radius 1, height 1), so the draw stays in that cell.
+          MassConsumptionMessage draw{};
+          draw.cellIdx = c;
+          draw.callbackIdx = -1;
+          draw.mass = kg;
+          draw.elementIdx = oxygen;
+          draw.radius = 1;
+          draw.height = 1;
+          sim_handle_message(static_cast<int32_t>(SimMessageHash::MassConsumption), sizeof(draw),
+                             reinterpret_cast<const uint8_t*>(&draw));
+        }
+      }
+      // The draw lands on the next tick and that tick's mixing already runs, so what is read
+      // there is the total, which the mixing cannot change: the fourth cell's 1 kg.
+      Tick(w, &vis);
+      const float far0 = sim_debug_gas_mass(c11, oxygen);
+      const float near0 = sim_debug_gas_mass(c00, oxygen) + sim_debug_gas_mass(c10, oxygen) +
+                          sim_debug_gas_mass(c01, oxygen);
+      const GameDataUpdate* u = nullptr;
+      for (int i = 0; i < 25; ++i) u = Tick(w, &vis);
+      const float far1 = sim_debug_gas_mass(c11, oxygen);
+      const float near1 = sim_debug_gas_mass(c00, oxygen) + sim_debug_gas_mass(c10, oxygen) +
+                          sim_debug_gas_mass(c01, oxygen);
+      printf("  (i) %s: drawn cells %.6f -> %.6f kg, untouched cell %.6f -> %.6f kg, %d awake\n",
+             how, near0, near1, far0, far1, awake(c11));
+      Check(std::fabs(near0 + far0 - 1.0f) < 0.001f && std::fabs(near1 + far1 - 1.0f) < 0.001f,
+            (std::string("(i) ") + how +
+             ": the draw took the three cells' 3 kg and left the fourth's 1 kg, conserved after")
+                .c_str());
+      Check(far1 < 0.5f && near1 > 0.5f,
+            (std::string("(i) ") + how +
+             ": the drawn cells wake the room, and the untouched cell's gas flows into them")
+                .c_str());
+      // And nothing is left behind in vanilla's grid. The vent's pair is sent in one frame,
+      // kConvertToVanillaMass first; DrainQueue used to run every kRemoveVanillaMass before any
+      // kConvertToVanillaMass, so the removal found the cell empty and took nothing, and the
+      // conversion then left its whole kilogram there: a second copy of the gas the vent had
+      // already piped away (a live airlock test: an emptied chamber cell read 98 kPa through
+      // AmbientPressurePa's vanilla fallback, and the airlock never opened).
+      const float vanilla = u ? u->mass[c00] + u->mass[c10] + u->mass[c01] : -1.0f;
+      printf("  (i) %s: vanilla grid mass left in the drawn cells %.6f kg\n", how, vanilla);
+      Check(vanilla >= 0.0f && vanilla < 1e-6f,
+            (std::string("(i) ") + how + ": the draw leaves no gas in vanilla's grid").c_str());
+    }
+
+    // (j) A DRAW OF A SECOND SPECIES AFTER A FIRST. Mod 1's Active Vent draws a mixture one
+    // species a tick, each through the pair (i) tests. The first species' pair leaves
+    // the drawn cell's vanilla entry holding that species at 0 kg -- kRemoveVanillaMass takes
+    // the mass and leaves the element -- and ApplyConvertToVanillaMass accepted only a matching
+    // element or the vacuum element, so the second species was sent to DisplaceGasFromDrain,
+    // which moves nothing out of an empty cell, refused, and refunded to the mixture while the
+    // vent had already piped it: a live airlock test drew 16.4 kg of air into its pipe from a
+    // 4.5 kg chamber. An empty gas entry holds nothing to displace, so it now takes the species.
+    {
+      uint16_t carbon = 0;
+      if (!Resolve(t, simhost::kCarbonDioxide, "CarbonDioxide", &carbon)) return 1;
+      World w;
+      std::vector<uint8_t> vis;
+      const int c00 = 1 * 4 + 1, c10 = 1 * 4 + 2, c01 = 2 * 4 + 1, c11 = 2 * 4 + 2;
+      const std::vector<int> chamber{c00, c10, c01, c11};
+      Check(boot_hollow(w, 4, 4, chamber, &vis), "(j) the 2x2 chamber is promoted");
+      for (int c : chamber) {
+        InjectGas(c, oxygen, 0.5f, 300.0f);
+        InjectGas(c, carbon, 0.5f, 300.0f);
+      }
+      for (int i = 0; i < 5; ++i) Tick(w, &vis);
+      auto mixture = [&]() {
+        double kg = 0.0;
+        for (int c : chamber) kg += sim_debug_gas_mass(c, oxygen) + sim_debug_gas_mass(c, carbon);
+        return kg;
+      };
+      const double before = mixture();
+      const GameDataUpdate* u = nullptr;
+      // Two turns of the rotation, 0.1 kg of each species from every cell per draw, both species'
+      // pairs in ONE drain -- the vent ticks on Sim200ms, not on the sim's step, and two of its
+      // ticks can land together. With a tick between them the entry was already back to vacuum
+      // and this passed before the fix; in one drain it left 0.8 of the 1.6 kg in the mixture.
+      for (int turn = 0; turn < 4; ++turn) {
+        const uint16_t species = (turn % 2 == 0) ? carbon : static_cast<uint16_t>(oxygen);
+        for (int c : chamber) {
+          ext::ConvertToVanillaMassMessage out{c, species, 0.1f, 300.0f};
+          sim_handle_message(ext::kConvertToVanillaMass, static_cast<int>(sizeof(out)),
+                             reinterpret_cast<const uint8_t*>(&out));
+          ext::RemoveVanillaMassMessage drain{c, 0.1f};
+          sim_handle_message(ext::kRemoveVanillaMass, static_cast<int>(sizeof(drain)),
+                             reinterpret_cast<const uint8_t*>(&drain));
+        }
+        if (turn % 2 == 1) u = Tick(w, &vis);
+      }
+      const double after = mixture();
+      double vanilla = 0.0;
+      for (int c : chamber) vanilla += u ? u->mass[c] : 1.0;
+      printf("  (j) mixture %.6f -> %.6f kg (16 draws of 0.1 kg), vanilla grid left %.6f kg\n",
+             before, after, vanilla);
+      Check(std::fabs(before - 4.0) < 1e-4, "(j) the chamber starts with 4 kg of oxygen and CO2");
+      Check(std::fabs((before - after) - 1.6) < 1e-4,
+            "(j) every draw left the mixture, the second species' as well as the first's");
+      Check(vanilla < 1e-6, "(j) and none of it is left in vanilla's grid");
+    }
+
+    // (k) A DOOR SPLITS THE ROOM. ONI closes a pressure door with ReplaceAndDisplaceElement to
+    // its solid element plus SolidImpermeable (Door.cs), never kGasImpermeable, so the room graph
+    // was never marked dirty: a live airlock test's chamber stayed one room with both closed
+    // doors and the vacuum outside, and the Active Vent read that room's mean as empty while the
+    // chamber still held 0.001 kPa, which the airlock's program (`bgt r0 0`) waited on forever.
+    // A 3x1 promoted corridor; the middle cell is closed as a door closes, then opened as it
+    // opens (ReplaceAndDisplaceElement to Vacuum).
+    {
+      World w;
+      std::vector<uint8_t> vis;
+      const int left = 1 * 5 + 1, middle = 1 * 5 + 2, right = 1 * 5 + 3;
+      Check(boot_hollow(w, 5, 3, {left, middle, right}, &vis), "(k) the 3x1 corridor is promoted");
+      for (int c : {left, middle, right}) InjectGas(c, oxygen, 1.0f, 300.0f);
+      Tick(w, &vis);
+      Check(sim_room_id(left) >= 0 && sim_room_id(left) == sim_room_id(right),
+            "(k) open, the corridor is one room");
+      auto door = [&](uint16_t element, float mass) {
+        ModifyCellMessage mc{};
+        mc.cellIdx = middle;
+        mc.callbackIdx = -1;
+        mc.temperature = 300.0f;
+        mc.mass = mass;
+        mc.diseaseCount = 0;
+        mc.elementIdx = element;
+        mc.replaceType = 2;  // kReplaceAndDisplace, as Door.cs sends it
+        mc.diseaseIdx = 0xFF;
+        mc.addSubType = 0;
+        sim_handle_message(static_cast<int32_t>(SimMessageHash::ModifyCell), sizeof(mc),
+                           reinterpret_cast<const uint8_t*>(&mc));
+      };
+      door(st_granite, 200.0f);
+      Tick(w, &vis);
+      Tick(w, &vis);
+      printf("  (k) closed: rooms %d | %d | %d\n", sim_room_id(left), sim_room_id(middle),
+             sim_room_id(right));
+      Check(sim_room_id(middle) == -1 && sim_room_id(left) >= 0 && sim_room_id(right) >= 0 &&
+                sim_room_id(left) != sim_room_id(right),
+            "(k) a door closed by ReplaceAndDisplaceElement splits the room in two");
+      door(vacuum, 0.0f);
+      Tick(w, &vis);
+      Tick(w, &vis);
+      printf("  (k) opened: rooms %d | %d | %d\n", sim_room_id(left), sim_room_id(middle),
+             sim_room_id(right));
+      Check(sim_room_id(left) >= 0 && sim_room_id(left) == sim_room_id(middle) &&
+                sim_room_id(middle) == sim_room_id(right),
+            "(k) and opened again the corridor is one room");
+    }
+
+    Check(SetTunableFloat("RoomStirRate", 0.33f) && SetTunableInt("MixtureConduction", 1),
+          "the stir section leaves RoomStirRate and MixtureConduction at their defaults");
   }
 
   sim_shutdown();
