@@ -78,10 +78,10 @@ inline bool StirPair(World& w, const ElementTable& table, size_t a, size_t b, fl
   const uint8_t mask_a = w.GasOccupiedMask(a);
   const uint8_t mask_b = w.GasOccupiedMask(b);
   if (mask_a == 0 || mask_b == 0) return false;
-  // Never into liquid: either end holding condensed mass refuses the pair (MixPair would still
-  // let such a cell GIVE; the stir is symmetric, so it cannot).
-  if (table.Phase(w.Phase(a).element) >= kStateLiquid) return false;
-  if (table.Phase(w.Phase(b).element) >= kStateLiquid) return false;
+  // Reciprocal exchange is weighted by receiving volume, preserving uniform density.
+  const double va = GasVolume(w, table, a, tun), vb = GasVolume(w, table, b, tun);
+  if (!(va > 0.0) || !(vb > 0.0)) return false;
+  if ((w.Properties()[a] | w.Properties()[b]) & kGasImpermeable) return false;
 
   const float ta = w.Phase(a).temperature;
   const float tb = w.Phase(b).temperature;
@@ -113,6 +113,7 @@ inline bool StirPair(World& w, const ElementTable& table, size_t a, size_t b, fl
   // The settled floor: a pair this close in temperature whose every species would move less
   // than MinTransferMass writes nothing and marks nothing dirty, so a settled room can sleep.
   const double s = share;
+  const double ab = 2.0 * vb / (va + vb), ba = 2.0 * va / (va + vb);
   if (std::fabs(ta - tb) < tun.room_stir_min_delta_k) {
     bool any = false;
     for (int i = 0; i < union_n && !any; ++i) {
@@ -120,7 +121,7 @@ inline bool StirPair(World& w, const ElementTable& table, size_t a, size_t b, fl
       const int sb = FindSlot(w, b, species_union[i]);
       const double ma = sa >= 0 ? w.GasMass(a, sa) : 0.0;
       const double mb = sb >= 0 ? w.GasMass(b, sb) : 0.0;
-      any = std::fabs(s * (mb - ma)) > tun.min_transfer_mass;
+      any = std::fabs(s * (ba * mb - ab * ma)) > tun.min_transfer_mass;
     }
     if (!any) return false;
   }
@@ -154,8 +155,8 @@ inline bool StirPair(World& w, const ElementTable& table, size_t a, size_t b, fl
     const double mb = sb >= 0 ? w.GasMass(b, sb) : 0.0;
     // Each direction needs a slot on its receiving side; a full side refuses that direction
     // only. A side that holds the species already has its slot.
-    double give_ab = s * ma;
-    double give_ba = s * mb;
+    double give_ab = s * ab * ma;
+    double give_ba = s * ba * mb;
     if (give_ab > 0.0 && sb < 0) {
       sb = FindOrClaimSlot(w, b, sp);
       if (sb < 0) give_ab = 0.0;
@@ -203,7 +204,17 @@ inline bool StirPair(World& w, const ElementTable& table, size_t a, size_t b, fl
 
   // The payload rides the gas: exchanged by the same share, exact in sum, free
   // when no gas payload is live.
-  w.GasPayloadExchange(a, b, share);
+  if (w.GasPayloadActive()) {
+    for (const World::PayloadProperty& p : w.GasPayloadProperties()) {
+      float* x = p.data + a * static_cast<size_t>(p.arity);
+      float* y = p.data + b * static_cast<size_t>(p.arity);
+      for (int32_t k = 0; k < p.arity; ++k) {
+        const float delta = static_cast<float>(s * (ba * y[k] - ab * x[k]));
+        x[k] += delta;
+        y[k] -= delta;
+      }
+    }
+  }
 
   // Same settle and the same ledger boundary as MixPair's: the part of a temperature write
   // that lands on a cell's vanilla mass is heat crossing into the grid, booked as emitted.

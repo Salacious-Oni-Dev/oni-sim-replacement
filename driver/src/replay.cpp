@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../../abi/sim_abi.h"
+#include "klei_path.h"
 
 using namespace oni_sim;
 
@@ -119,7 +120,7 @@ int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
 
   const char* corpus_path = nullptr;
-  const char* dll = "SimDLL_orig.dll";
+  const char* dll = KleiSimDllPath();
   int32_t stop_after = -1;
   bool quiet = false;
   // Parse and summarise the corpus without loading the sim. Lets the record format be

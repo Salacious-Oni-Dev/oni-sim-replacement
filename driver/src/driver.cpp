@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../../abi/sim_abi.h"
+#include "klei_path.h"
 
 using namespace oni_sim;
 
@@ -314,8 +315,7 @@ int main(int argc, char** argv) {
   const char* corpus_path = nullptr;
   int g_ticks = 20;
   bool g_profile = false;
-  const char* dll = argc > 1 ? argv[1]
-                             : "SimDLL_orig.dll";
+  const char* dll = argc > 1 ? argv[1] : KleiSimDllPath();
   // argv[1] is the DLL (kept for compatibility); --corpus <path> supplies the real
   // element and disease tables.
   for (int i = 1; i < argc; ++i) {

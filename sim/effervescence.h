@@ -117,7 +117,7 @@ inline bool FizzAddCell(const World& w, const World::Effervescence& cfg,
   if (cell >= w.PaddedCount()) return false;
   const PhaseEntry& g = w.Phase(cell);
   const uint8_t phase = table.Phase(g.element);
-  if (phase != kStateGas && phase != kStateVacuum) return false;
+  if (phase != kStateGas && phase != kStateVacuum && !w.GasOccupiedMask(cell)) return false;
   const double t = g.temperature > 1.0f ? g.temperature : 1.0f;
   auto add_gas = [&](uint16_t element, float mass) {
     if (!(mass > 0.0f)) return;
@@ -134,9 +134,9 @@ inline bool FizzAddCell(const World& w, const World::Effervescence& cfg,
   for (int s = 0; s < gas::kMaxSpeciesPerCell; ++s) {
     if (mask & (1u << s)) add_gas(w.GasSpecies(cell, s), w.GasMass(cell, s));
   }
-  double volume = tun.cell_volume_m3;
+  double volume = w.GasOccupiedMask(cell) ? gas::GasVolume(w, table, cell, tun) : tun.cell_volume_m3;
   const size_t pw = static_cast<size_t>(w.PaddedWidth());
-  if (cell >= pw) {
+  if (!w.GasOccupiedMask(cell) && cell >= pw) {
     const size_t below = cell - pw;
     const PhaseEntry& l = w.Phase(below);
     if (table.Phase(l.element) == kStateLiquid && l.mass > 0.0f) {

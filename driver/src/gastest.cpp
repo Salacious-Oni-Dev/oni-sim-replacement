@@ -883,13 +883,8 @@ void TestMixPairCarriesHeat() {
         "emitted energy -- the mixture is outside the grid's books");
 }
 
-// Liquid and the mixture never share a cell. `MixPair` does not give to a cell holding
-// liquid (and drains one that already has slots); `EvictMixture` moves a cell's slots into one
-// gas neighbour of its room with their heat, or refuses and moves nothing; `SwapMixture`
-// carries the slots with the PhaseEntry they share a temperature with. Without this the mixture
-// would spread into a promoted room's pond cells and every liquid kernel would refuse them, so
-// the pond, and any liquid resting on mixture gas, would stop moving.
-ElementTable MakeLiquidMixtureTable() {
+// Film/headspace coexistence and transactional full-cell evacuation.
+ElementTable MakeLiquidMixtureTable(bool physical_masses = false) {
   std::vector<Element> els(5);
   memset(els.data(), 0, els.size() * sizeof(Element));
   els[0].id = 0;  els[0].state = kStateVacuum;
@@ -897,8 +892,11 @@ ElementTable MakeLiquidMixtureTable() {
   els[1].specificHeatCapacity = 1.005f;         // O2
   els[2].id = 2;  els[2].state = kStateGas;     els[2].molarMass = 0.044f;
   els[2].specificHeatCapacity = 0.846f;         // CO2
+  els[3].maxMass = 1000.0f;
+  els[3].viscosity = 125.0f;
   els[3].id = 3;  els[3].state = kStateLiquid;  els[3].specificHeatCapacity = 4.179f;  // water
   els[4].id = 4;  els[4].state = kStateSolid;   els[4].specificHeatCapacity = 0.8f;    // rock
+  if (physical_masses) { els[1].molarMass = 32.0f; els[2].molarMass = 44.0f; }
   std::vector<uint8_t> blob(4 + els.size() * sizeof(Element));
   const int32_t n = static_cast<int32_t>(els.size());
   memcpy(blob.data(), &n, 4);
@@ -911,8 +909,253 @@ ElementTable MakeLiquidMixtureTable() {
   return table;
 }
 
+// The same five elements with water freezing to the rock (the small-freeze preflight arm):
+// water's low transition is the rock at 273.15 K, and the rock's default mass makes a 10 kg
+// film a small freeze (10 / 1000 <= the 0.8 `SmallFreezeOreRatio`). The rock keeps maxMass 0,
+// so it has no gas volume and the transition reaches the gas preflight.
+ElementTable MakeFilmFreezeTable() {
+  std::vector<Element> els(5);
+  memset(els.data(), 0, els.size() * sizeof(Element));
+  els[0].id = 0;  els[0].state = kStateVacuum;
+  els[1].id = 1;  els[1].state = kStateGas;     els[1].molarMass = 0.032f;
+  els[1].specificHeatCapacity = 1.005f;         // O2
+  els[2].id = 2;  els[2].state = kStateGas;     els[2].molarMass = 0.044f;
+  els[2].specificHeatCapacity = 0.846f;         // CO2
+  els[3].maxMass = 1000.0f;
+  els[3].viscosity = 125.0f;
+  els[3].id = 3;  els[3].state = kStateLiquid;  els[3].specificHeatCapacity = 4.179f;  // water
+  els[3].lowTemp = 273.15f;  els[3].lowTempTransitionIdx = 4;
+  els[3].highTemp = 372.15f; els[3].highTempTransitionIdx = kNoElement;
+  els[4].id = 4;  els[4].state = kStateSolid;   els[4].specificHeatCapacity = 0.8f;    // rock
+  els[4].defaultValues.mass = 1000.0f;
+  for (int k : {0, 1, 2, 4}) {
+    els[k].lowTempTransitionIdx = kNoElement;
+    els[k].highTempTransitionIdx = kNoElement;
+  }
+  std::vector<uint8_t> blob(4 + els.size() * sizeof(Element));
+  const int32_t n = static_cast<int32_t>(els.size());
+  memcpy(blob.data(), &n, 4);
+  memcpy(blob.data() + 4, els.data(), els.size() * sizeof(Element));
+  ElementTable table;
+  if (!table.Load(blob.data(), blob.size())) {
+    printf("  FAIL: synthetic film-freeze ElementTable failed to load\n");
+    ++g_fail_count;
+  }
+  return table;
+}
+
+// Subcases of the liquid/mixture admission arm; keep the published arm census unchanged.
+bool FilmRoomRegression(ElementTable table) {
+  World w;
+  w.Allocate(15, 9);
+  // 35 DirtyWater films, endpoints 0.035 and 0.47 kg, exact prescribed sum 7.76 kg.
+  double film_mass = 0.0;
+  for (size_t c = 0; c < 135; ++c) {
+    const size_t p = w.Padded(c);
+    w.Phase(p).temperature = 295.0f;
+    if (c < 35) {
+      w.Phase(p).element = 3;
+      w.Phase(p).mass = c == 0 ? 0.035f : c == 34 ? 0.47f : 7.255f / 33.0f;
+      film_mass += w.Phase(p).mass;
+    }
+  }
+  // Physically correct molecular masses for this room (the older synthetic fixtures use
+  // deliberately tiny molar masses). The film's full-cell definition is 1000 kg/m3.
+  table = MakeLiquidMixtureTable(true);
+  InjectSpecies(w, w.Padded(0), 1, 150.0f);
+  InjectSpecies(w, w.Padded(134), 2, 40.0f);
+  auto totals = [&]() {
+    double mass = 0.0, energy = 0.0;
+    for (size_t c = 0; c < 135; ++c) {
+      const size_t p = w.Padded(c);
+      double hc = gas::GasHeatCapacity(w, table, p);
+      for (int k = 0; k < kMaxSpeciesPerCell; ++k) mass += w.GasMass(p, k);
+      hc += static_cast<double>(w.Phase(p).mass) * table.At(w.Phase(p).element).specificHeatCapacity;
+      energy += hc * w.Phase(p).temperature;
+    }
+    return std::pair<double, double>(mass, energy);
+  };
+  const auto before = totals();
+  RoomGraph rooms = BuildRoomGraph(w, table, 15, 9);
+  SetRoomOwned(rooms, 0, true);
+  for (int i = 0; i < 12000; ++i) {
+    EvictMixtureFromCondensedCells(w, table, rooms, 0);
+    MixRoomPooled(w, table, rooms, 0.5f);
+  }
+  double volume = 0.0, moles = 0.0;
+  for (size_t c = 0; c < 135; ++c) {
+    volume += GasVolume(w, table, w.Padded(c));
+    moles += CellMoles(w, table, w.Padded(c));
+  }
+  const double expected = moles * g_tunables.gas_constant_r * 295.0 / volume;
+  const double full = moles * g_tunables.gas_constant_r * 295.0 / 135.0;
+  double worst = 0.0, worst_full = 0.0;
+  int occupied = 0;
+  for (size_t c = 0; c < 135; ++c) {
+    const size_t p = w.Padded(c);
+    occupied += w.GasOccupiedMask(p) != 0;
+    worst = std::max(worst, std::fabs(CellPressure(w, table, p) / expected - 1.0));
+    worst_full = std::max(worst_full, std::fabs(CellPressure(w, table, p) / full - 1.0));
+  }
+  const auto after = totals();
+  OniRoomAggregate aggregate{};
+  const bool aggregated = ComputeRoomAggregate(w, table, rooms, 0, &aggregate);
+  bool ok = occupied == 135 && worst < 0.01 && worst_full < 0.01 &&
+      std::fabs(film_mass - 7.76) < 1e-6 && std::fabs(after.first - before.first) < 1e-4 &&
+      std::fabs(after.second - before.second) < 1e-5 * before.second && aggregated &&
+      aggregate.mixtureCellCount == 135 && std::fabs(aggregate.meanPressurePa / expected - 1.0) < 0.01;
+  printf("  135-cell DirtyWater regression: %s, films %.6f kg, gas %.6f kg, Vgas %.9f m3, "
+         "occupied %d, worst P %.6f%% / full %.6f%%, mass drift %.3g, energy drift %.3g\n",
+         ok ? "PASS" : "FAIL", film_mass, after.first, volume, occupied, worst * 100,
+         worst_full * 100, after.first - before.first, after.second - before.second);
+  // Unequal-volume pressure and stirring equilibrium, plus transactional admission refusal.
+  World pair;
+  pair.Allocate(2, 1);
+  const size_t a = pair.Padded(0), b = pair.Padded(1);
+  pair.Phase(a).temperature = pair.Phase(b).temperature = 295.0f;
+  pair.Phase(b).element = 3; pair.Phase(b).mass = 500.0f;
+  InjectSpecies(pair, a, 1, 2.0f); InjectSpecies(pair, b, 1, 1.0f);
+  const float pa = CellPressure(pair, table, a);
+  const bool stirred = StirPair(pair, table, a, b, 0.125f);
+  ok &= !stirred && std::fabs(CellPressure(pair, table, b) / pa - 1.0f) < 1e-6f;
+  RoomGraph pg = BuildRoomGraph(pair, table, 2, 1);
+  SetRoomOwned(pg, 0, true);
+  pair.MutableProperties(a) |= kGasImpermeable;
+  ok &= !AdmitLiquid(pair, table, &pg, b, 3, 1000.0f, 0) && pair.GasMass(b, 0) == 1.0f;
+  ok &= GasVolumeForLiquid(table, 4, 0.0f) == 0.0f &&
+        GasVolumeForLiquid(table, 3, 1001.0f) == 0.0f;
+  Tunables larger = g_tunables;
+  larger.cell_volume_m3 = 2.0f;
+  ok &= std::fabs(GasVolumeForLiquid(table, 3, 500.0f, larger) - 1.0f) < 1e-6f;
+  ok &= GasVolumeForLiquid(table, 3, 999.998f) > 0.0f &&
+        GasVolumeForLiquid(table, 3, 999.9995f) == 0.0f;
+  for (float invalid : {0.0f, -1.0f, std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN()}) {
+    ElementTable invalid_table = table;
+    invalid_table.MutableAttributes().WriteF32(invalid_table.LiquidDensityAttribute(), 3, invalid);
+    ok &= GasVolumeForLiquid(invalid_table, 3, 0.1f) == 0.0f;
+  }
+  ElementTable dense = table;
+  dense.MutableAttributes().WriteF32(dense.LiquidDensityAttribute(), 3, 2000.0f);
+  ok &= std::fabs(GasVolumeForLiquid(dense, 3, 500.0f) - 0.75f) < 1e-6f;
+  // A hot film falls/spreads while gas remains spatially owned. Close the combined books.
+  World moving;
+  moving.Allocate(3, 3);
+  for (size_t c = 0; c < 9; ++c) {
+    const size_t p = moving.Padded(c);
+    moving.Phase(p).temperature = 300.0f;
+    InjectSpecies(moving, p, 1, 1.0f);
+  }
+  moving.Phase(moving.Padded(7)).element = 3;
+  moving.Phase(moving.Padded(7)).mass = 0.47f;
+  moving.Phase(moving.Padded(7)).temperature = 350.0f;
+  RoomGraph moving_rooms = BuildRoomGraph(moving, table, 3, 3);
+  SetRoomOwned(moving_rooms, 0, true);
+  auto moving_energy = [&]() {
+    double total = 0.0;
+    for (size_t c = 0; c < 9; ++c) {
+      const size_t p = moving.Padded(c);
+      total += GridCellEnergy(moving, table, p) + gas::GasHeatCapacity(moving, table, p) *
+               moving.Phase(p).temperature;
+    }
+    return total;
+  };
+  const double moving_before = moving_energy();
+  for (int i = 0; i < 20; ++i)
+    for (size_t ri = 0; ri < moving.RegionCount(); ++ri)
+      StepFlow(&moving, table, false, 0, ri, &moving_rooms);
+  double liquid_after = 0.0;
+  for (size_t c = 0; c < 9; ++c) {
+    const size_t p = moving.Padded(c);
+    liquid_after += moving.Phase(p).mass;
+    ok &= moving.GasMass(p, FindSlot(moving, p, 1)) == 1.0f;
+  }
+  ok &= std::fabs(moving_energy() - moving_before) < 1e-5 * moving_before &&
+        std::fabs(liquid_after - 0.47) < 1e-6 && moving.Phase(moving.Padded(7)).mass < 0.47f;
+  printf("  moving film: liquid %.9f kg, combined energy drift %.6g kJ: %s\n",
+         liquid_after, moving_energy() - moving_before, ok ? "PASS" : "FAIL");
+  DiseaseTable diseases;
+  // Actual drain-side add/removal: instant equilibration closes both layers' energy books.
+  World landing;
+  landing.Allocate(3, 3);
+  const size_t landing_cell = landing.Padded(4);
+  landing.Phase(landing_cell).temperature = 400.0f;
+  InjectSpecies(landing, landing_cell, 1, 1.0f);
+  const CellModContext cm{&landing, &table, &diseases, 0};
+  const double incoming = 0.47 * table.At(3).specificHeatCapacity * 290.0;
+  const double gas_before = gas::GasHeatCapacity(landing, table, landing_cell) * 400.0;
+  AddLiquid(cm, landing_cell, 3, 0.47f, 290.0f, 0xFF, 0);
+  const double landed_energy = GridCellEnergy(landing, table, landing_cell) +
+      gas::GasHeatCapacity(landing, table, landing_cell) * landing.Phase(landing_cell).temperature;
+  ok &= landing.Phase(landing_cell).mass == 0.47f &&
+        std::fabs(landed_energy - gas_before - incoming) < 1e-5 * landed_energy;
+  const float shared_t = landing.Phase(landing_cell).temperature;
+  RemoveFromCell(cm, landing_cell, kStateLiquid, -0.47f);
+  ok &= landing.Phase(landing_cell).mass == 0.0f &&
+        landing.Phase(landing_cell).temperature == shared_t && landing.GasMass(landing_cell, 0) == 1.0f;
+  for (size_t c = 0; c < 9; ++c)
+    if (c != 4) landing.Phase(landing.Padded(c)).element = 4;
+  // A sourceless add (its caller has given the mass up) is never refused, or the mass would be
+  // deleted. With no neighbour to evacuate into, the slots stay parked in a cell with no
+  // headspace (pressure 0, so no mixing pair touches them) until a mixing tick can move them,
+  // and the one shared temperature closes both layers' energy books.
+  const double full_before = GridCellEnergy(landing, table, landing_cell) +
+      gas::GasHeatCapacity(landing, table, landing_cell) * landing.Phase(landing_cell).temperature;
+  const double full_incoming = 1000.0 * table.At(3).specificHeatCapacity * 290.0;
+  AddLiquid(cm, landing_cell, 3, 1000.0f, 290.0f, 0xFF, 0);
+  const double full_after = GridCellEnergy(landing, table, landing_cell) +
+      gas::GasHeatCapacity(landing, table, landing_cell) * landing.Phase(landing_cell).temperature;
+  ok &= landing.Phase(landing_cell).mass == 1000.0f && landing.GasMass(landing_cell, 0) == 1.0f &&
+        !(GasVolume(landing, table, landing_cell) > 0.0f) &&
+        CellPressure(landing, table, landing_cell) == 0.0f &&
+        std::fabs(full_after - full_before - full_incoming) < 1e-5 * full_after;
+  printf("  landing / drain / sourceless full inflow lands, gas parked: %s\n", ok ? "PASS" : "FAIL");
+  // The existing blob stores vanilla films and gas slots independently, without a version change.
+  const auto bytes = EncodeSaveBlob(w.ToBlob(0, 0, table, diseases));
+  SaveBlob decoded;
+  std::string error;
+  World loaded;
+  const bool restored = DecodeSaveBlob(bytes.data(), bytes.size(), &decoded, &error) &&
+                        loaded.FromBlob(decoded, table, diseases, &error);
+  ok &= restored;
+  if (restored) {
+    for (size_t c = 0; c < 135; ++c) {
+      const size_t p = w.Padded(c), q = loaded.Padded(c);
+      ok &= w.Phase(p).element == loaded.Phase(q).element &&
+            w.Phase(p).mass == loaded.Phase(q).mass &&
+            w.Phase(p).temperature == loaded.Phase(q).temperature &&
+            CellPressure(w, table, p) == CellPressure(loaded, table, q);
+    }
+  }
+  printf("  unequal volume stir / full fill refusal / densities / epsilon / film save: %s\n",
+         ok ? "PASS" : "FAIL");
+  // An eviction through a throwaway graph (the drain-side and transition sites build one on the
+  // spot) must not wake the target through it: the live graph's awake count would stay 0 and
+  // the room would be skipped. Deferred, the next mixing tick wakes it through the live graph.
+  World wake;
+  wake.Allocate(2, 1);
+  const size_t wa = wake.Padded(0), wb = wake.Padded(1);
+  wake.Phase(wa).temperature = wake.Phase(wb).temperature = 295.0f;
+  InjectSpecies(wake, wa, 1, 1.0f);
+  wake.Phase(wa).element = 3; wake.Phase(wa).mass = 1000.0f;
+  RoomGraph live = BuildRoomGraph(wake, table, 2, 1);
+  SetRoomOwned(live, 0, true);
+  for (size_t q : {wa, wb}) { wake.MutableGasSleeping(q) = 1; RoomOnCellSlept(live, q); }
+  RoomGraph scratch = BuildRoomGraph(wake, table, 2, 1);
+  const bool evicted = EvictMixture(wake, table, &scratch, wa, 0, true);
+  const bool deferred = evicted && wake.GasOccupiedMask(wa) == 0 && FindSlot(wake, wb, 1) >= 0 &&
+      wake.GasSleeping(wb) == 1 && wake.GasDirty(wb) == 1 && live.awake_count[0] == 0;
+  std::vector<uint8_t> wake_stable(wake.GameCount(), 0);
+  TickRoomPooledMixing(wake, table, live, 0.5f, wake_stable, 1000);
+  const bool woke = wake.GasSleeping(wb) == 0 && live.awake_count[0] > 0;
+  ok &= deferred && woke;
+  printf("  scratch-graph eviction defers its wake to the live graph: %s (deferred %d, woke %d)\n",
+         deferred && woke ? "PASS" : "FAIL", deferred, woke);
+  return ok;
+}
+
 void TestLiquidMeetsMixture() {
-  printf("\n=== liquid and the mixture never share a cell ===\n");
+  printf("\n=== liquid films share gas headspace ===\n");
   ElementTable table = MakeLiquidMixtureTable();
   constexpr uint16_t kWater = 3, kRock = 4;
   auto slots_mass = [&](const World& w, size_t c) {
@@ -935,7 +1178,7 @@ void TestLiquidMeetsMixture() {
     return hc * w.Phase(c).temperature;
   };
 
-  // MixPair: a water cell beside mixture gas is never given any, and gives back what it has.
+  // MixPair shares a film cell and equilibrates the two layers' heat.
   {
     World w;
     w.Allocate(2, 1);
@@ -949,8 +1192,8 @@ void TestLiquidMeetsMixture() {
     for (int i = 0; i < 50; ++i) MixPair(w, table, a, b, 0.2f);
     printf("  gas beside water: water cell slots mask 0x%02x after 50 steps\n",
            w.GasOccupiedMask(b));
-    Check(w.GasOccupiedMask(b) == 0 && w.Phase(b).temperature == 280.0f,
-          "MixPair never gives mixture gas to a cell holding liquid, and leaves its temperature");
+    Check(w.GasOccupiedMask(b) != 0 && w.Phase(b).temperature > 280.0f && FilmRoomRegression(table),
+          "MixPair admits films, shares heat, and passes the headspace regression subcases");
     InjectSpecies(w, b, kCO2, 0.1f);
     const double total_before = slots_mass(w, a) + slots_mass(w, b);
     for (int i = 0; i < 50; ++i) MixPair(w, table, a, b, 0.2f);
@@ -958,7 +1201,7 @@ void TestLiquidMeetsMixture() {
     const float left = sb >= 0 ? w.GasMass(b, sb) : 0.0f;
     printf("  stray CO2 in the water cell: 0.1000 kg -> %.4f kg\n", left);
     Check(left < 0.1f && std::fabs(slots_mass(w, a) + slots_mass(w, b) - total_before) < 1e-6,
-          "and a water cell that already carries slots gives them back, conserving mass");
+          "a film cell exchanges species with its neighbour, conserving mass");
   }
 
   // EvictMixture, into the first qualifying neighbour, heat and all.
@@ -1002,15 +1245,14 @@ void TestLiquidMeetsMixture() {
               g.awake_count[static_cast<size_t>(g.room_of[up])] == awake_before + 1,
           "the target is woken and the room's awake count follows");
 
-    // Second eviction, rotation 0 again, but the cell above now holds water: the next
-    // orthogonal in `DisplaceGas`'s order (left) takes it.
+    // A partial film above remains the first eligible evacuation target.
     w.Phase(up).element = kWater;
     w.Phase(up).mass = 5.0f;
     InjectSpecies(w, mid, kCO2, 0.3f);
     const bool ok2 = EvictMixture(w, table, &g, mid, 0);
-    Check(ok2 && FindSlot(w, left, kCO2) >= 0 && w.GasOccupiedMask(mid) == 0,
-          "a neighbour holding liquid is passed over and the next one in DisplaceGas's order "
-          "takes the gas");
+    Check(ok2 && FindSlot(w, up, kCO2) >= 0 && w.GasOccupiedMask(mid) == 0 &&
+              FindSlot(w, left, kCO2) < 0,
+          "a neighbour holding a thin liquid film accepts evacuated gas in its headspace");
   }
 
   // Refusal: a one-cell room has no neighbour to take the gas, so nothing moves.
@@ -1044,6 +1286,121 @@ void TestLiquidMeetsMixture() {
               w.GasMass(hi, FindSlot(w, hi, kO2)) == 0.4f && w.GasSleeping(hi) == 1 &&
               w.GasSleeping(lo) == 0,
           "SwapMixture exchanges the slots and the sleep flags of the two cells");
+  }
+
+  // Film heat (1): AddSolid's vertical-displacement overwrite over a sealed film cell. The liquid
+  // has nowhere to go and the gas cannot be evacuated, so the gas stays parked under the solid;
+  // the overwrite writes the solid's temperature and the parked gas keeps its own heat.
+  {
+    World w;
+    w.Allocate(3, 3);
+    for (size_t c = 0; c < 9; ++c) {
+      w.Phase(w.Padded(c)).element = kRock;
+      w.Phase(w.Padded(c)).mass = 100.0f;
+      w.Phase(w.Padded(c)).temperature = 290.0f;
+    }
+    const size_t mid = w.Padded(4);
+    w.Phase(mid).element = kWater;
+    w.Phase(mid).mass = 0.47f;
+    w.Phase(mid).temperature = 400.0f;
+    InjectSpecies(w, mid, kO2, 1.0f);
+    DiseaseTable diseases;
+    const CellModContext cm{&w, &table, &diseases, 0};
+    const double gas_heat = GasHeatCapacity(w, table, mid) * w.Phase(mid).temperature;
+    AddSolid(cm, mid, kRock, 10.0f, 290.0f, 0xFF, 0, kDoVerticalDisplacement);
+    const double expected = 10.0 * table.At(kRock).specificHeatCapacity * 290.0 + gas_heat;
+    const double got = cell_energy(w, mid);
+    printf("  cx-008 AddSolid over a sealed film: cell %.6f kJ, expected %.6f kJ\n", got, expected);
+    Check(w.Phase(mid).element == kRock && w.Phase(mid).mass == 10.0f &&
+              std::fabs(slots_mass(w, mid) - 1.0) < 1e-9 &&
+              std::fabs(got - expected) < 1e-6 * expected,
+          "cx-008: AddSolid's displacement overwrite keeps the parked gas's heat (solid + gas "
+          "energy closes)");
+  }
+
+  // Film heat (2): FlowKeepInflow's spawn branch over a film holding resident gas. stepflowtest's
+  // shape: W (100 kg, 300 K) takes inflow from L (900 kg, 350 K) earlier in the sweep, then falls
+  // into the open cell below as a particle at its start mass and temperature; W keeps the inflow
+  // at the temperature that closes the liquid's books, and the gas keeps its own heat. The
+  // freeze table's water has the 273.15 / 372.15 K window `SpawnFallingLiquid` tests (the
+  // mixture table's water has none, so no particle would spawn); the heat capacities match.
+  {
+    const ElementTable flow = MakeFilmFreezeTable();
+    World w;
+    w.Allocate(5, 4);
+    auto pad = [&](int x, int y) { return w.Padded(static_cast<size_t>(x + y * 5)); };
+    auto set = [&](int x, int y, uint16_t el, float kg, float t) {
+      PhaseEntry& p = w.Phase(pad(x, y));
+      p.element = el;
+      p.mass = kg;
+      p.temperature = t;
+    };
+    for (int y = 0; y < 4; ++y)
+      for (int x = 0; x < 5; ++x) set(x, y, kRock, 100.0f, 300.0f);
+    set(1, 2, kWater, 900.0f, 350.0f);
+    set(1, 1, kWater, 900.0f, 350.0f);
+    set(2, 2, kWater, 100.0f, 300.0f);
+    set(2, 1, 0, 0.0f, 0.0f);
+    set(3, 2, 0, 0.0f, 0.0f);
+    const size_t wc = pad(2, 2);
+    InjectSpecies(w, wc, kO2, 5.0f);
+    auto total = [&]() {
+      double e = 0.0;
+      for (size_t c = 0; c < 20; ++c) e += cell_energy(w, w.Padded(c));
+      return e;
+    };
+    const double before = total();
+    RoomGraph rooms = BuildRoomGraph(w, flow, 5, 4);
+    std::vector<SpawnFallingLiquidInfo> falling;
+    const Tunables saved = g_tunables;
+    g_tunables.flow_keep_inflow = 1;
+    for (size_t ri = 0; ri < w.RegionCount(); ++ri)
+      StepFlow(&w, flow, false, 0, ri, &rooms, &falling, nullptr, true, nullptr);
+    g_tunables = saved;
+    double after = total();
+    for (const SpawnFallingLiquidInfo& f : falling)
+      after += static_cast<double>(f.mass) * table.At(kWater).specificHeatCapacity * f.temperature;
+    printf("  cx-008 keep-inflow spawn over a film with gas: %zu particle(s), W %.4f kg at "
+           "%.4f K, energy drift %.6g kJ\n",
+           falling.size(), w.Phase(wc).mass, w.Phase(wc).temperature, after - before);
+    Check(falling.size() == 1 && w.Phase(wc).element == kWater && w.Phase(wc).mass > 0.0f &&
+              std::fabs(slots_mass(w, wc) - 5.0) < 1e-9 &&
+              std::fabs(after - before) < 1e-7 * before,
+          "cx-008: FlowKeepInflow's kept-temperature closure keeps the resident gas's heat "
+          "(grid + gas + particle energy closes)");
+  }
+
+  // Film heat (3): a thin film whose freeze is a small freeze drops ore and empties the cell, so a
+  // resident gas that cannot be evacuated no longer refuses it; the gas keeps its heat.
+  {
+    const ElementTable freeze = MakeFilmFreezeTable();
+    World w;
+    w.Allocate(3, 3);
+    for (size_t c = 0; c < 9; ++c) {
+      w.Phase(w.Padded(c)).element = kRock;
+      w.Phase(w.Padded(c)).mass = 100.0f;
+      w.Phase(w.Padded(c)).temperature = 260.0f;
+    }
+    const size_t mid = w.Padded(4);
+    w.Phase(mid).element = kWater;
+    w.Phase(mid).mass = 10.0f;
+    w.Phase(mid).temperature = 250.0f;
+    InjectSpecies(w, mid, kO2, 1.0f);
+    const double gas_before = GasHeatCapacity(w, freeze, mid) * w.Phase(mid).temperature;
+    std::vector<StateChangeOre> ores;
+    const bool fired = TransitionCell(&w, freeze, 1 + 1, 1 + 1, &ores, PhaseRules{}, nullptr,
+                                      nullptr, true);
+    const double after = GridCellEnergy(w, freeze, mid) +
+                         GasHeatCapacity(w, freeze, mid) * w.Phase(mid).temperature;
+    printf("  cx-008 small freeze under sealed gas: fired %d, ores %zu, element %u, "
+           "energy %.6f -> %.6f kJ\n",
+           fired, ores.size(), w.Phase(mid).element, gas_before, after);
+    Check(fired && ores.size() == 1 && ores[0].element == kRock && ores[0].mass == 10.0f &&
+              freeze.Phase(w.Phase(mid).element) != kStateLiquid &&
+              std::fabs(slots_mass(w, mid) - 1.0) < 1e-9 &&
+              std::fabs(after - gas_before) < 1e-9 * gas_before,
+          "cx-008: a small freeze under gas that cannot evacuate drops ore and keeps the gas's "
+          "heat");
   }
 }
 
@@ -1703,6 +2060,21 @@ void TestExtMessageTable() {
       // Steam Room: kPromoteRoom with the room's gas moved in. Unpublished, as kPromoteRoom is.
       {"kPromoteRoomAbsorb", 0x4F4E495B, ext::kMessageClassParameter, ext::kDeliveryQueued,
        ext::kPhaseUnpublished},
+      // Multiplayer: the lockstep frame cadence. Immediate, because it changes
+      // what the next PrepareGameData does; a checkpoint-class switch read by no phase.
+      {"kSetDeterministicCadence", 0x4F4E495C, ext::kMessageClassCheckpoint,
+       ext::kDeliveryImmediate, ext::kPhaseUnpublished},
+      // Multiplayer: the vanilla lock. Immediate, because it swaps the tunable
+      // table and returns its result; a checkpoint-class switch read by no phase.
+      {"kSetVanillaLock", 0x4F4E495D, ext::kMessageClassCheckpoint, ext::kDeliveryImmediate,
+       ext::kPhaseUnpublished},
+      // Chemistry: a row of the reaction table, content data that returns its ChemResult.
+      // Immediate for the registration reason; no phase reads it (SIM_ChemApply does).
+      {"kSetChemReaction", 0x4F4E495E, ext::kMessageClassParameter, ext::kDeliveryImmediate,
+       ext::kPhaseUnpublished},
+      // Chemistry: binds a lane of chem.solute_mass to a species; read by StepChemistry.
+      {"kSetSoluteLane", 0x4F4E495F, ext::kMessageClassParameter, ext::kDeliveryImmediate,
+       ext::kPhaseChemistry},
   };
   const int32_t expected_n = static_cast<int32_t>(sizeof(kExpected) / sizeof(kExpected[0]));
 
@@ -1778,8 +2150,8 @@ void TestExtMessageTable() {
     if (kRows[i].delivery == ext::kDeliveryQueued) ++queued;
     if (kRows[i].delivery == ext::kDeliveryImmediate) ++immediate;
   }
-  Check(queued == 34 && immediate == 9,
-        "34 queued, 9 immediate -- the census the docs publish, checked as a total so that "
+  Check(queued == 34 && immediate == 13,
+        "34 queued, 13 immediate -- the census the docs publish, checked as a total so that "
         "two compensating edits cannot pass");
 
   // The immediate ones by name, because WHICH ones is the load-bearing part. The three
@@ -1811,14 +2183,28 @@ void TestExtMessageTable() {
                        strcmp(kRows[i].name, "kSetVisibilityState") == 0 ||
                        // Restore mode: sent before the Load, which is handled on the calling
                        // thread, so a queued one would drain after the Load it was for.
-                       strcmp(kRows[i].name, "kSetLoadIsRestore") == 0;
+                       strcmp(kRows[i].name, "kSetLoadIsRestore") == 0 ||
+                       // The lockstep cadence: it changes what the very next
+                       // PrepareGameData does, which a queued switch would learn a frame late.
+                       strcmp(kRows[i].name, "kSetDeterministicCadence") == 0 ||
+                       // The vanilla lock: it swaps the tunable table, which a
+                       // queued swap would leave to a frame that already read the old one, and
+                       // returns its result.
+                       strcmp(kRows[i].name, "kSetVanillaLock") == 0 ||
+                       // A reaction row: content data pushed at load whose result (an
+                       // unbalanced row is refused) is the only place a refusal can be acted on,
+                       // and SIM_ChemApply on the same tick must see the row just pushed.
+                       strcmp(kRows[i].name, "kSetChemReaction") == 0 ||
+                       // A solute lane: same reason as a reaction row, and a row naming a lane
+                       // species resolves against the binding, so it must land first.
+                       strcmp(kRows[i].name, "kSetSoluteLane") == 0;
     if (!known) {
       printf("    %s is declared immediate and this test does not know why\n", kRows[i].name);
       immediate_set_ok = false;
     }
   }
   Check(immediate_set_ok,
-        "the immediate messages are the nine with a written reason to be immediate");
+        "the immediate messages are the ones with a written reason to be immediate");
 
   // THE DISPATCHER'S TWO PREDICATES, against this test's own hand-typed opinion. Both are
   // generated from ONI_EXT_MESSAGE_LIST -- which means the generator needs a check that is NOT
@@ -2014,6 +2400,24 @@ ONI_ABI_SAME_VALUE(ONI_TRANSPORT_FOLLOWS_GAS_MASS_CONSERVED, ext::kTransportFoll
 ONI_ABI_SAME_VALUE(ONI_MSG_SET_GAS_PAYLOAD_SETTLE, ext::kSetGasPayloadSettle);
 ONI_ABI_SAME_VALUE(ONI_MSG_MODIFY_MIXTURE_CELL_ENERGY, ext::kModifyMixtureCellEnergy);
 ONI_ABI_SAME_VALUE(ONI_MSG_PROMOTE_ROOM_ABSORB, ext::kPromoteRoomAbsorb);
+ONI_ABI_SAME_VALUE(ONI_MSG_SET_DETERMINISTIC_CADENCE, ext::kSetDeterministicCadence);
+ONI_ABI_SAME_VALUE(ONI_MSG_SET_CHEM_REACTION, ext::kSetChemReaction);
+ONI_ABI_SAME_VALUE(ONI_MSG_SET_SOLUTE_LANE, ext::kSetSoluteLane);
+ONI_ABI_SAME_VALUE(ONI_CHEM_MAX_TERMS, ext::kChemMaxTerms);
+ONI_ABI_SAME_VALUE(ONI_CHEM_MAX_REACTIONS, ext::kChemMaxReactions);
+ONI_ABI_SAME_VALUE(ONI_CHEM_ACID_BASE_ARITY, ext::kChemAcidBaseArity);
+ONI_ABI_SAME_VALUE(ONI_CHEM_OK, ext::kChemOk);
+ONI_ABI_SAME_VALUE(ONI_CHEM_BAD_PAYLOAD, ext::kChemBadPayload);
+ONI_ABI_SAME_VALUE(ONI_CHEM_BAD_TERMS, ext::kChemBadTerms);
+ONI_ABI_SAME_VALUE(ONI_CHEM_UNBALANCED, ext::kChemUnbalanced);
+ONI_ABI_SAME_VALUE(ONI_CHEM_TABLE_FULL, ext::kChemTableFull);
+ONI_ABI_SAME_VALUE(ONI_CHEM_UNKNOWN_REACTION, ext::kChemUnknownReaction);
+ONI_ABI_SAME_VALUE(ONI_CHEM_UNKNOWN_ELEMENT, ext::kChemUnknownElement);
+ONI_ABI_SAME_VALUE(ONI_CHEM_UNSET_ENTHALPY, ext::kChemUnsetEnthalpy);
+ONI_ABI_SAME_VALUE(ONI_CHEM_SHORT_INPUT, ext::kChemShortInput);
+ONI_ABI_SAME_VALUE(ONI_CHEM_NO_HEAT_CAPACITY, ext::kChemNoHeatCapacity);
+ONI_ABI_SAME_VALUE(ONI_CHEM_ENERGY_DEFICIT, ext::kChemEnergyDeficit);
+ONI_ABI_SAME_VALUE(ONI_CHEM_SMALL_OUTPUT, ext::kChemSmallOutput);
 ONI_ABI_SAME_VALUE(ONI_PAYLOAD_RELEASED_MASSLESS, ext::kPayloadReleasedMassless);
 ONI_ABI_SAME_VALUE(ONI_PAYLOAD_RELEASED_EFFERVESCENCE, ext::kPayloadReleasedEffervescence);
 ONI_ABI_SAME_VALUE(ONI_PAYLOAD_CONSUMER_MASS_CONSUMPTION, ext::kPayloadConsumerMassConsumption);
@@ -2140,6 +2544,18 @@ ONI_ABI_SAME_SIZE(OniPromoteRoomMessage, ext::PromoteRoomMessage);
 ONI_ABI_SAME_FIELD(OniPromoteRoomMessage, ext::PromoteRoomMessage, cellIdx);
 ONI_ABI_SAME_SIZE(OniPromoteRoomAbsorbMessage, ext::PromoteRoomAbsorbMessage);
 ONI_ABI_SAME_FIELD(OniPromoteRoomAbsorbMessage, ext::PromoteRoomAbsorbMessage, cellIdx);
+ONI_ABI_SAME_SIZE(OniSetDeterministicCadenceMessage, ext::SetDeterministicCadenceMessage);
+ONI_ABI_SAME_FIELD(OniSetDeterministicCadenceMessage, ext::SetDeterministicCadenceMessage, enabled);
+ONI_ABI_SAME_FIELD(OniSetDeterministicCadenceMessage, ext::SetDeterministicCadenceMessage,
+                   reserved);
+static_assert(std::is_same<OniChemReactionTerm, ext::ChemTerm>::value,
+              "ext::ChemTerm is an alias of the published OniChemReactionTerm, not a copy");
+ONI_ABI_SAME_SIZE(OniSetChemReactionMessage, ext::SetChemReactionMessage);
+ONI_ABI_SAME_FIELD(OniSetChemReactionMessage, ext::SetChemReactionMessage, reactionId);
+ONI_ABI_SAME_FIELD(OniSetChemReactionMessage, ext::SetChemReactionMessage, clear);
+ONI_ABI_SAME_FIELD(OniSetChemReactionMessage, ext::SetChemReactionMessage, reactantCount);
+ONI_ABI_SAME_FIELD(OniSetChemReactionMessage, ext::SetChemReactionMessage, productCount);
+ONI_ABI_SAME_FIELD(OniSetChemReactionMessage, ext::SetChemReactionMessage, terms);
 
 ONI_ABI_SAME_SIZE(OniSetInvertedGravityElementMessage, ext::SetInvertedGravityElementMessage);
 ONI_ABI_SAME_FIELD(OniSetInvertedGravityElementMessage, ext::SetInvertedGravityElementMessage,
@@ -2681,6 +3097,8 @@ void TestExtApiHeader() {
       {ONI_PROP_ODOUR, ext::kOdourProperty, "sim.odour"},
       {ONI_PROP_PARTICULATE, ext::kParticulateProperty, "sim.particulate"},
       {ONI_PROP_DEPOSIT, ext::kDepositProperty, "sim.deposit"},
+      {ONI_PROP_SOLUTE_MASS, ext::kSoluteMassProperty, "chem.solute_mass"},
+      {ONI_ATTR_CHEM_SOLVENT, ext::kAttrChemSolvent, "chem.solvent"},
   };
   bool names_ok = true;
   for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); ++i) {
@@ -2691,7 +3109,7 @@ void TestExtApiHeader() {
     }
   }
   Check(names_ok,
-        "the eight well-known property/attribute/stream names are spelled identically in "
+        "the well-known property/attribute/stream names are spelled identically in "
         "abi/sim_ext_api.h and abi/sim_abi_ext.h");
 
   // The id range, checked as arithmetic rather than as a restatement: a published header that
@@ -6327,6 +6745,261 @@ void TestMixtureCondensation() {
   }
 }
 
+// The thin-liquid clear in StepPostProcess (a film under `thin_liquid_kg` becomes vacuum) must
+// not delete the heat of the mixture slots that share the cleared cell's temperature. The
+// film's own m*c*T is booked as ThinLiquid; without ClearCell's guard the slots' share would
+// be deleted unbooked (0.005 kg of water under 1 kg of O2 at 600 K would lose 603 kJ in one
+// step).
+//
+// Every arm is a 3x3 world with water in the centre cell at 600 K. An arm passes when the
+// change in total heat (phase entries plus slots) equals what the energy books recorded.
+void TestThinFilmKeepsSlotHeat() {
+  printf("\n=== thin-liquid clear keeps the mixture slots' heat ===\n");
+  const ElementTable table = MakeLiquidMixtureTable(true);
+  struct Result {
+    double unbooked, slot_mass_after;
+    float temperature;
+    uint16_t element;
+  };
+  auto arm = [&](const char* name, float water_kg, float o2_kg, bool whole_room, int steps) {
+    World w;
+    w.Allocate(3, 3);
+    const int32_t region[4] = {0, 0, 3, 3};
+    w.SetActiveRegions(region, 1);
+    const size_t centre = w.Padded(4);
+    w.Phase(centre).element = 3;
+    w.Phase(centre).mass = water_kg;
+    w.Phase(centre).temperature = 600.0f;
+    if (o2_kg > 0.0f) InjectSpecies(w, centre, 1, o2_kg);
+    if (whole_room) {
+      for (size_t c = 0; c < 9; ++c) {
+        const size_t p = w.Padded(c);
+        if (p == centre) continue;
+        w.Phase(p).temperature = 600.0f;
+        InjectSpecies(w, p, 1, 1.0f);
+      }
+    }
+    auto total = [&]() {
+      double e = 0.0;
+      for (size_t c = 0; c < 9; ++c) {
+        const size_t p = w.Padded(c);
+        double hc = GasHeatCapacity(w, table, p);
+        hc += static_cast<double>(w.Phase(p).mass) *
+              table.At(w.Phase(p).element).specificHeatCapacity;
+        e += hc * w.Phase(p).temperature;
+      }
+      return e;
+    };
+    auto books = [&]() {
+      const auto& b = w.EnergyBooks();
+      return b.thin_liquid + b.unstable + b.cleared + b.wisp + b.consumed + b.emitted;
+    };
+    const double before = total(), booked_before = books();
+    std::vector<UnstableCellInfo> unstable;
+    std::vector<SpawnFallingLiquidInfo> falling;
+    for (int s = 0; s < steps; ++s) {
+      for (size_t ri = 0; ri < w.RegionCount(); ++ri) {
+        StepPostProcess(&w, table, static_cast<uint16_t>(s), &unstable, ri, &falling);
+      }
+    }
+    Result r;
+    r.unbooked = (total() - before) - (books() - booked_before);
+    r.slot_mass_after = 0.0;
+    for (int k = 0; k < kMaxSpeciesPerCell; ++k) r.slot_mass_after += w.GasMass(centre, k);
+    r.temperature = w.Phase(centre).temperature;
+    r.element = w.Phase(centre).element;
+    printf("  %-10s water %.3f kg, O2 %.1f kg, %d step(s): unbooked %.6f kJ, centre %.1f K, "
+           "element %u, %zu unstable, %zu falling\n",
+           name, water_kg, o2_kg, steps, r.unbooked, r.temperature, r.element, unstable.size(),
+           falling.size());
+    return r;
+  };
+
+  const Result bare = arm("no slots", 0.005f, 0.0f, false, 1);
+  Check(std::fabs(bare.unbooked) <= 1e-3 && bare.element == 0 && bare.temperature == 0.0f,
+        "a thin film with no slots clears to vacuum at 0 K and its heat is booked (vanilla)");
+  const Result film = arm("slots", 0.005f, 1.0f, false, 1);
+  Check(std::fabs(film.unbooked) <= 1e-3,
+        "a thin film cleared under a mixture slot deletes no unbooked heat");
+  Check(film.element == 0 && film.temperature == 600.0f && film.slot_mass_after == 1.0,
+        "the cleared cell is vacuum, and its slot keeps its mass and its 600 K");
+  const Result thick = arm("thick", 0.5f, 1.0f, false, 1);
+  Check(std::fabs(thick.unbooked) <= 1e-3 && thick.element == 3 && thick.temperature == 600.0f,
+        "a film above the threshold is not cleared (control)");
+  for (float kg : {0.005f, 0.05f, 0.5f, 5.0f}) {
+    const Result room = arm("whole room", kg, 1.0f, true, 10);
+    Check(std::fabs(room.unbooked) <= 1e-3,
+          "ten post-process steps over a slot-filled room delete no unbooked heat");
+  }
+}
+
+// LIQUID LAYER, the thin film: in a mixture-owned cell the
+// thin-liquid clear hands its film to `EvaporateThinFilm`, and what the cell's vapour pressure
+// and heat allow becomes steam in the cell's own slots, paying its latent heat. Before this the
+// film was deleted (a gas-leak scene lost 0.10 kg of 69.2 kg sprayed).
+//
+// Every arm is the L1 rig: a floor row, a room of oxygen above it, a water film in the middle
+// cell. An arm's heat closes when the change in total m*c*T equals the vanilla books (the film
+// leaving the grid) plus the film census (the vapour's m*c*T in, the latent heat out).
+void TestThinFilmEvaporatesIntoMixture() {
+  printf("\n=== liquid layer: a thin film evaporates into its mixture cell ===\n");
+  const ElementTable table = MakeSteamTable();
+  constexpr uint16_t kSteam = 1, kWater = 2, kO2 = 3, kFloor = 4;
+  const float volume = g_tunables.cell_volume_m3;
+  const float gas_r = g_tunables.gas_constant_r;
+  auto sat_kg = [&](float t) {
+    const double sat_pa = 1000.0 * 3.8782059839e-19 * std::pow(static_cast<double>(t), 7.90030107708);
+    return sat_pa * volume / (gas_r * t) * 18.0 / gas::kGramsPerKilogram;
+  };
+  struct Result {
+    double steam, evaporated, unbooked, o2;
+    float temperature;
+    uint16_t element;
+    double refused[World::kFilmGateCount];
+    // True when `gate` holds `kg` (within `tol`) and every other gate holds nothing.
+    bool OnlyGate(int32_t gate, double kg, double tol) const {
+      for (int32_t k = 0; k < World::kFilmGateCount; ++k) {
+        if (k == gate ? std::fabs(refused[k] - kg) > tol : refused[k] != 0.0) return false;
+      }
+      return true;
+    }
+  };
+  auto arm = [&](const char* name, float film_kg, float t, float o2_kg, float steam_kg,
+                 bool promote, bool fill_slots) {
+    World w;
+    w.Allocate(3, 3);
+    const int32_t region[4] = {0, 0, 3, 3};
+    w.SetActiveRegions(region, 1);
+    for (size_t c = 0; c < 9; ++c) w.Phase(w.Padded(c)).temperature = t;
+    for (size_t c = 0; c < 3; ++c) {
+      w.Phase(w.Padded(c)).element = kFloor;
+      w.Phase(w.Padded(c)).mass = 1000.0f;
+    }
+    const size_t mid = w.Padded(4);
+    for (size_t c = 3; c < 9; ++c) {
+      const float kg = w.Padded(c) == mid ? o2_kg : 50.0f;
+      if (kg > 0.0f) InjectSpecies(w, w.Padded(c), kO2, kg);
+    }
+    if (steam_kg > 0.0f) InjectSpecies(w, mid, kSteam, steam_kg);
+    if (fill_slots) {
+      // Eight occupied slots and none of them steam: the table has one other gas, so the
+      // remaining seven hold more oxygen.
+      for (int k = 1; k < kMaxSpeciesPerCell; ++k) {
+        w.MutableGasSpecies(mid, k) = kO2;
+        w.MutableGasMass(mid, k) = 0.1f;
+      }
+      w.MutableGasOccupiedMask(mid) = 0xFF;
+    }
+    RoomGraph g = BuildRoomGraph(w, table, 3, 3);
+    if (promote) SetRoomOwned(g, g.room_of[mid], true);
+    w.Phase(mid).element = kWater;
+    w.Phase(mid).mass = film_kg;
+    auto total = [&]() {
+      double e = 0.0;
+      for (size_t c = 0; c < 9; ++c) {
+        const size_t p = w.Padded(c);
+        double hc = GasHeatCapacity(w, table, p);
+        hc += static_cast<double>(w.Phase(p).mass) *
+              table.At(w.Phase(p).element).specificHeatCapacity;
+        e += hc * w.Phase(p).temperature;
+      }
+      return e;
+    };
+    auto books = [&]() {
+      const auto& b = w.EnergyBooks();
+      const auto& f = w.FilmEvaporationBooks();
+      return b.thin_liquid + b.unstable + b.cleared + b.wisp + b.consumed + b.emitted +
+             f.vapour_kj - f.latent_kj;
+    };
+    const double before = total(), booked_before = books();
+    std::vector<UnstableCellInfo> unstable;
+    std::vector<SpawnFallingLiquidInfo> falling;
+    StepPostProcess(&w, table, 0, &unstable, 0, &falling, nullptr, false, nullptr, {}, nullptr,
+                    &g);
+    Result r;
+    r.unbooked = (total() - before) - (books() - booked_before);
+    const int s = FindSlot(w, mid, kSteam);
+    r.steam = s >= 0 ? static_cast<double>(w.GasMass(mid, s)) : 0.0;
+    r.o2 = 0.0;
+    for (int k = 0; k < kMaxSpeciesPerCell; ++k)
+      if (w.GasSpecies(mid, k) == kO2) r.o2 += w.GasMass(mid, k);
+    r.evaporated = w.FilmEvaporationBooks().kg;
+    r.temperature = w.Phase(mid).temperature;
+    r.element = w.Phase(mid).element;
+    printf("  %-12s film %.4f kg at %.1f K, O2 %.2f kg, steam %.4f kg: steam after %.6f kg, "
+           "evaporated %.6f kg, centre %.4f K, unbooked %.6f kJ\n",
+           name, film_kg, t, o2_kg, steam_kg, r.steam, r.evaporated, r.temperature, r.unbooked);
+    printf("  %-12s refused kg by gate:", "");
+    for (int32_t k = 0; k < World::kFilmGateCount; ++k) {
+      r.refused[k] = w.FilmRefusedKg(k);
+      printf(" %.6f", r.refused[k]);
+    }
+    printf("\n");
+    return r;
+  };
+
+  // Dry and warm: the whole film goes, and 50 kg of oxygen pays 0.005 kg * 2257 kJ/kg.
+  const Result dry = arm("dry", 0.005f, 400.0f, 50.0f, 0.0f, true, false);
+  Check(dry.element == 0 && dry.steam == static_cast<double>(0.005f) &&
+            dry.evaporated == static_cast<double>(0.005f),
+        "a thin film in a dry promoted cell becomes steam in that cell, all of it");
+  const double dry_t = 400.0 - 0.005 * 2257.0 / (50.0 * 1.005 + 0.005 * 2.0);
+  Check(std::fabs(dry.temperature - dry_t) <= 1e-3 && dry.o2 == 50.0,
+        "the cell pays the latent heat out of its shared temperature, priced over slots + vapour");
+  Check(std::fabs(dry.unbooked) <= 2e-3, "the dry arm's heat closes against the books");
+  Check(dry.OnlyGate(-1, 0.0, 0.0), "a film that evaporates whole books no refusal at any gate");
+
+  // Saturated: nothing can evaporate, so the film is cleared as before.
+  const float wet_steam = static_cast<float>(2.0 * sat_kg(320.0f));
+  const Result wet = arm("saturated", 0.005f, 320.0f, 50.0f, wet_steam, true, false);
+  Check(wet.element == 0 && wet.steam == static_cast<double>(wet_steam) &&
+            wet.evaporated == 0.0 && wet.temperature == 320.0f,
+        "a film in a saturated cell does not evaporate (cleared as vanilla, slots untouched)");
+  Check(std::fabs(wet.unbooked) <= 1e-3, "the saturated arm's heat closes against the books");
+  Check(wet.OnlyGate(World::kFilmGateAtOrBelowSat, 0.005f, 0.0),
+        "the saturated arm books its whole film at the saturation-temperature gate");
+
+  // 2 g short of saturation: only those 2 g of the 5 g film evaporate.
+  const float near_steam = static_cast<float>(sat_kg(320.0f) - 0.002);
+  const Result near = arm("near sat", 0.005f, 320.0f, 50.0f, near_steam, true, false);
+  Check(std::fabs(near.evaporated - 0.002) <= 2e-5 &&
+            std::fabs(near.steam - sat_kg(320.0f)) <= 2e-5,
+        "evaporation stops at the saturation pressure of the cell's own temperature");
+  Check(std::fabs(near.unbooked) <= 2e-3, "the near-saturation arm's heat closes");
+  Check(near.OnlyGate(World::kFilmGateRemainder, 0.003, 2e-5) &&
+            std::fabs(near.refused[World::kFilmGateRemainder] + near.evaporated - 0.005f) <= 1e-9,
+        "what saturation left of the film is booked as the remainder");
+
+  // Thin gas: 0.05 kg of oxygen cannot pay for 5 g of steam, so only what its heat above the
+  // saturation temperature affords evaporates and the cell does not go below it.
+  const Result thin = arm("thin gas", 0.005f, 400.0f, 0.05f, 0.0f, true, false);
+  Check(thin.evaporated > 0.0 && thin.evaporated < 0.005 && thin.temperature >= 273.15f - 0.01f,
+        "a cell that cannot afford the latent heat evaporates only what it can pay for");
+  Check(std::fabs(thin.unbooked) <= 1e-3, "the thin-gas arm's heat closes");
+  Check(thin.OnlyGate(World::kFilmGateRemainder, 0.005f - thin.evaporated, 1e-9),
+        "what the cell could not pay for is booked as the remainder");
+
+  // Not promoted: vanilla owns the cell and the clear is today's.
+  const Result plain = arm("not promoted", 0.005f, 400.0f, 50.0f, 0.0f, false, false);
+  Check(plain.steam == 0.0 && plain.evaporated == 0.0 && plain.temperature == 400.0f,
+        "outside a promoted room the film is cleared as before");
+  Check(plain.OnlyGate(World::kFilmGateNotOwned, 0.005f, 0.0),
+        "a film over slots in a room that is not promoted books at the ownership gate");
+
+  // Eight slots of other gas: nowhere for the vapour to go.
+  const Result full = arm("full slots", 0.005f, 400.0f, 50.0f, 0.0f, true, true);
+  Check(full.steam == 0.0 && full.evaporated == 0.0 && full.temperature == 400.0f,
+        "a cell whose eight slots hold other species refuses and clears as before");
+  Check(full.OnlyGate(World::kFilmGateSlotsFull, 0.005f, 0.0),
+        "the full cell books its whole film at the slots-full gate");
+
+  // No gas in the cell at all: the vanilla clear, 0 K, and the first gate.
+  const Result bare = arm("no slots", 0.005f, 400.0f, 0.0f, 0.0f, true, false);
+  Check(bare.evaporated == 0.0 && bare.temperature == 0.0f &&
+            bare.OnlyGate(World::kFilmGateNoSlots, 0.005f, 0.0),
+        "a film in a promoted cell with no gas clears to 0 K and books at the no-slots gate");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   bool perf = false;
@@ -6378,6 +7051,8 @@ int main(int argc, char** argv) {
   TestEffervescenceThinPocket();
   TestEffervescenceSurface();
   TestMixtureCondensation();
+  TestThinFilmKeepsSlotHeat();
+  TestThinFilmEvaporatesIntoMixture();
   }
   printf("\n%s\n", g_fail_count == 0 ? "done: all PASS" : "done: FAILURES PRESENT");
   const bool goldens_ok = goldens::CheckCount(goldens_path, "gastest.checks", g_check_count,

@@ -78,7 +78,7 @@ Things worth knowing:
 | version | written by | contents |
 |---|---|---|
 | 13 | older game builds | 21-byte header without `x`/`y`, 12-byte cells without radiation, the disease array, then 4 ignored bytes per cell; no backwall. The game does not read its border ring, and neither does this library |
-| 14 | older game builds | read as 15 |
+| 14 | older game builds | two shapes, told apart by size. The real one: version 15's 29-byte header and 16-byte cells, the disease array, then 4 ignored bytes per cell; no backwall, and the border ring is not read. A version 15 blob stamped 14 is read as 15 |
 | 15 | the game, and this library for any world that uses no extension data | the layout above |
 | 16, 17 | pre-release builds of this library | 15 plus fixed gas-mixture and room-promotion sections; read, no longer written |
 | 18 | pre-release builds of this library | 15 plus the self-describing extension section (below); read, no longer written |

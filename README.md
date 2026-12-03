@@ -27,21 +27,27 @@ the replacement simulation library needs `OniFramework` together with `OniFramew
 it is built on; a mod that does not needs only `OniFramework.Library` 1.3 or later, and runs on the
 game's own `SimDLL.dll`.
 
-**Status: alpha.** Interfaces can still change between releases.
+**Status: beta.** Interfaces can still change between releases.
 
 **Windows only.** The simulation library is a Windows DLL, so the SDK needs the game's Windows
 version.
 
-## Alpha 2 (current release)
+## Beta 1 (current release)
 
-Alpha 2 (`0.1.0-alpha.2`, library version 0.2) adds liquid depth pressure, several diseases per
-cell, an odour field, airborne particulate (smoke), condensation and heat exchange in gas-mixture
-rooms, and an ignition event stream. It makes one change to the game's own behaviour, named in the
-changelog. No Alpha 1 message, export or save layout is removed or changed.
+Beta 1 (`0.1.0-beta.1`) targets U60, build 764025, Spaced Out. It adds chemistry and
+lockstep interfaces, expands liquid pressure behavior, and supports the Real Water and
+Backwards Physics mods.
 
 [Changelog](CHANGELOG.md) ·
-[Release notes](https://github.com/Salacious-Oni-Dev/oni-sim-replacement/releases/tag/v0.1.0-alpha.2) ·
-[What is in Alpha 2, and its known limitations](https://github.com/Salacious-Oni-Dev/oni-sdk-docs/blob/main/NEXT-ALPHA.md#alpha-2)
+[Release notes](https://github.com/Salacious-Oni-Dev/oni-sim-replacement/releases/tag/v0.1.0-beta.1) ·
+[What is in Beta 1, and its known limitations](https://github.com/Salacious-Oni-Dev/oni-sdk-docs/blob/main/NEXT-ALPHA.md#beta-1)
+
+## Alpha 2
+
+Alpha 2 (`0.1.0-alpha.2`) is an earlier SDK release. See the changelog for repository history.
+
+[Changelog](CHANGELOG.md) ·
+[Release notes](https://github.com/Salacious-Oni-Dev/oni-sim-replacement/releases/tag/v0.1.0-alpha.2)
 
 ## What it does
 

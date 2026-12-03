@@ -194,16 +194,17 @@
 # The goldens are recorded for ONE invocation -- `--scenario all` against the pinned corpus.
 # Any other flag suspends the check, loudly, naming the flag.
 
-diffsim.all.digest   47fffb9c9341a5227e8ce8981855fd3c
-diffsim.all.lines    1135
-diffsim.all.frames   5733/5850/117
+diffsim.all.digest   d12f0ca9f6967fa7c5be9458d67de33b
+diffsim.all.lines    1144
+diffsim.all.frames   5782/5900/118
 
-# vftest.checks / gastest.checks are the number of Check() arms that RAN. Not the number that
+# vftest.checks / gastest.checks / mptest.checks are the number of Check() arms that RAN. Not the number that
 # passed -- a failing arm already fails the suite on its own. The hole this closes is an arm
 # that stops running at all, which no pass/fail count can see.
 
-vftest.checks        1131
-gastest.checks       411
+vftest.checks        1247
+gastest.checks       440
+mptest.checks        29
 census.granite       e6024c4d8b65936229c5b2a19eaeb1be
 census.asteroid      7d1e1bb9f540d0ce721601fa7fbe8072
 state.granite        0099addfae40c8d5833a4f98b07d2049
@@ -302,7 +303,8 @@ census.asteroid.f.r  db4a5f6a8f9d6126cd2087d8c5111c4e
 state.asteroid.f.r   1230d7bf4f4d407da6a59c30ffd512c6
 field.asteroid.f.r   dc920b10591816d452550482ae67530d
 simcheck.asteroid.f.r 4e1a72e526971a09ff307e56ceea0e0a
-hydrotest.checks     63
+hydrotest.checks     142
 ignitiontest.checks  44
 thermalgas.checks    23
 stepflowtest.checks  18
+chemtest.checks      75

@@ -23,6 +23,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -30,6 +31,7 @@
 #include "../../abi/sim_abi.h"
 #include "../../sim/saveblob.h"
 #include "goldens.h"
+#include "klei_path.h"
 #include "simcheck.h"
 
 using namespace oni_sim;
@@ -157,7 +159,7 @@ struct Backend {
     name = label;
     module = LoadLibraryA(dll);
     if (!module) {
-      // The default path points at SimDLL_orig.dll, which only exists while the shim is
+      // A path naming the shim-renamed original DLL only exists while the shim is
       // installed. With the shim removed, Klei's DLL is back under its own name — fall
       // back to it rather than failing, so the harness works in both states.
       std::string alt(dll);
@@ -510,11 +512,13 @@ bool g_ledger = false;
 
 // The field order `SIM_DebugLedger` publishes. Append only, never reorder — the DLL's copy
 // of this list is the other half of the contract.
-constexpr int kLedgerCount = 18;
+constexpr int kLedgerCount = 23;
 const char* const kLedgerFields[kLedgerCount] = {
     "grid",     "emitted",    "modified", "consumed", "dug",       "ore",
     "unstable", "sublimated", "wisp",     "thinliq",  "cleared",   "compconsumed",
-    "compemitted", "emitore", "mover", "worldinit", "atmosboundary", "dissolvedsurface"};
+    "compemitted", "emitore", "mover", "worldinit", "atmosboundary", "dissolvedsurface", "chemgrid",
+    // 19..22: boundary sub-accounts, in no sum -- see LedgerNet.
+    "emitrefused", "emitrefusedsilent", "blockeddestroyed", "dugsilent"};
 
 // Everything the grid gained, minus everything it lost. Field 0 is the grid itself and is
 // not part of the sum.
@@ -528,7 +532,12 @@ inline double LedgerNet(const double* v) {
   // planet handing gas to a sky-exposed cell, or taking it back. Added, not subtracted.
   // v[17] (dissolvedsurface) is a liquid surface dissolving gas out of the cell above into
   // `sim.dissolved_mass`, signed like `modified` -- it only charges negative.
-  return v[1] + v[2] + v[12] + v[14] + v[15] + v[16] + v[17] -
+  // v[18] (chemgrid) is the chemistry pass moving grid mass into or out of
+  // `chem.solute_mass`, signed like `modified`.
+  // v[19..22] (boundary sub-accounts) are in no sum. emitrefused never entered the grid;
+  // blockeddestroyed is already inside v[2] and dugsilent inside v[4]. They are the managed side's
+  // half of the books: what a caller handed over and nobody received.
+  return v[1] + v[2] + v[12] + v[14] + v[15] + v[16] + v[17] + v[18] -
          (v[3] + v[4] + v[5] + v[6] + v[7] + v[8] + v[9] + v[10] + v[11]);
 }
 
@@ -548,7 +557,7 @@ inline double LedgerAnchor(const double* v) { return v[0] - LedgerNet(v); }
 bool g_energy_ledger = false;
 
 // The field order `SIM_DebugEnergyLedger` publishes. Append only, never reorder.
-constexpr int kEnergyLedgerCount = 41;
+constexpr int kEnergyLedgerCount = 52;
 const char* const kEnergyLedgerFields[kEnergyLedgerCount] = {
     "grid",          "buildings", "conduits",      "chunks",        "bldgoperating",
     "bldgexchange",  "bldgreg",   "bldgenergymsg", "bldgwasteheat", "bldgcount",
@@ -559,7 +568,12 @@ const char* const kEnergyLedgerFields[kEnergyLedgerCount] = {
     "cleared",       "wisp",      "thinliquid",    "unstable",
     "consumedenergy", "emittedenergy", "compemitenergy", "mover", "worldinit",
     "sublimatedenergy", "phasechange", "transitionore", "absorbed", "atmosboundaryenergy",
-    "cellradiated", "dissolvedsurface", "cellenergycarry"};
+    "cellradiated", "dissolvedsurface", "cellenergycarry",
+    "onizunlandedmass", "onizunlandedclamp", "onizhanded", "onizcarried",
+    "chemreactionheat", "chemprecipitate", "conduitcontents",
+    "buildingenergyrefused",
+    // 49..51: boundary sub-accounts.
+    "dugenergy", "emitrefusedenergy", "blockeddestroyedenergy"};
 
 // Energy lives in four places and all four are inside the sim, so the conserved quantity is
 // their sum -- not the grid alone. A building shedding heat into the cell under it moves
@@ -619,9 +633,19 @@ inline double EnergyNet(const double* v) {
   //
   // v[39] (dissolvedsurface) is surface uptake: the grid's own change where a
   // liquid surface dissolved gas out of the cell above, signed as the grid sees it, so ADDED.
+  //
+  // v[41..44] (ONIZ) are in no sum: 41 and 42 are diagnostic, 43 is inside v[11]
+  // and 44 inside v[40]. v[45] (chemreactionheat) is the chemical energy a reaction
+  // released, ADDED; v[46] (chemprecipitate) is the m*c*T a precipitate carried out of the grid
+  // into debris, SUBTRACTED, as v[15] is.
+  // v[47] (conduitcontents) is every write to a conduit's contents energy -- the game's
+  // Set/Add/Remove and the manager's own exchange -- charged as measured, ADDED.
+  // v[49] (dugenergy) is a dug cell's m*c*T leaving the grid, signed negative, ADDED like
+  // v[24] (cleared). v[50] and v[51] are sub-accounts in no sum, as v[12] is.
   return v[4] + v[5] + v[6] + v[7] + v[8] + v[11] + v[13] - v[15] + v[16] + v[17] + v[18] +
          v[19] + v[21] + v[22] + v[23] + v[24] + v[25] + v[26] + v[27] + v[28] + v[29] +
-         v[30] + v[31] + v[32] + v[33] + v[34] + v[35] + v[36] + v[37] - v[38] + v[39];
+         v[30] + v[31] + v[32] + v[33] + v[34] + v[35] + v[36] + v[37] - v[38] + v[39] +
+         v[45] - v[46] + v[47] + v[49];
 }
 
 // The quantity that must not move, same shape as LedgerAnchor.
@@ -1141,9 +1165,22 @@ bool CompareUpdates(const GameDataUpdate* a, const GameDataUpdate* b, size_t cel
                   reinterpret_cast<const int32_t*>(b->backwallShouldTransitionInfos),
                   b->numBackwallShouldTransitionInfos, b->numFramesProcessed);
   extern bool g_show_messages;  // defined with the other dump flags, below
-  if (a->numSolidInfo != b->numSolidInfo) {
-    printf("  tick %-4d solidInfo            klei %d, mine %d\n", tick, a->numSolidInfo,
-           b->numSolidInfo);
+  // Equal counts are not equal lists: one cell going the wrong way, or the right count on
+  // the wrong cells, keeps the count. So the entries are
+  // compared too, as sorted (cell, isSolid) pairs, because the list order is the sim's
+  // own walk and the game applies each entry independently of it.
+  bool solid_lists_differ = a->numSolidInfo != b->numSolidInfo;
+  if (!solid_lists_differ && a->numSolidInfo > 0) {
+    std::vector<std::pair<int, int>> ka, mb;
+    for (int i = 0; i < a->numSolidInfo; ++i) ka.emplace_back(a->solidInfo[i].cellIdx, a->solidInfo[i].isSolid ? 1 : 0);
+    for (int i = 0; i < b->numSolidInfo; ++i) mb.emplace_back(b->solidInfo[i].cellIdx, b->solidInfo[i].isSolid ? 1 : 0);
+    std::sort(ka.begin(), ka.end());
+    std::sort(mb.begin(), mb.end());
+    solid_lists_differ = ka != mb;
+  }
+  if (solid_lists_differ) {
+    printf("  tick %-4d solidInfo            klei %d, mine %d%s\n", tick, a->numSolidInfo,
+           b->numSolidInfo, a->numSolidInfo == b->numSolidInfo ? " (same count, entries differ)" : "");
     // The entries, not just the count. A `solidInfo` carries which way the cell went, and
     // without that a divergence here reads as "one list is longer" when the question is
     // always which cell changed its mind and in which direction. Printed under `--messages`
@@ -6972,6 +7009,42 @@ void MessageOrderTick(Backend* s, const Tables& t, const World& w, int tick) {
   }
 }
 
+// `Dig` against an Unbreakable cell. The game marks every door cell Unbreakable (8) and
+// Door.SetSimState opens an airlock with `Dig(skipEvent)`; on the live game Klei's sim
+// emptied 94 of 94 such cells (measured live with the profiler off), while
+// ours refused them. Four probes in one granite world: Unbreakable with and without the event, a plain
+// cell (the control), and Unbreakable plus SolidImpermeable. The grid and the spawnOreInfo array say
+// whether each cell was emptied and whether ore was announced.
+World DigUnbreakable(const Tables& t) {
+  const uint16_t granite = static_cast<uint16_t>(t.IndexOf(kGranite));
+  World w;
+  w.Init(16, 10, granite, 1000.0f, 300.0f);
+  w.SetProperties(3, 4, kUnbreakable);
+  w.SetProperties(6, 4, kUnbreakable);
+  w.SetProperties(12, 4, static_cast<uint8_t>(kSolidImpermeable | kUnbreakable));
+  return w;
+}
+
+void SendDig(Backend* s, int32_t game_cell, uint8_t skip_event, int32_t callback = -1) {
+  DigMessage m{};
+  m.cellIdx = game_cell;
+  m.callbackIdx = callback;
+  m.skipEvent = skip_event;
+  m.backwall = 0;
+  s->handle_message(static_cast<int32_t>(SimMessageHash::Dig), sizeof(m),
+                    reinterpret_cast<const uint8_t*>(&m));
+}
+
+void DigUnbreakableTick(Backend* s, const Tables& t, const World& w, int tick) {
+  (void)t;
+  if (tick == 2) {
+    SendDig(s, w.Cell(3, 4), 1);   // a door opening: Unbreakable, skipEvent
+    SendDig(s, w.Cell(6, 4), 0);   // Unbreakable, announced
+    SendDig(s, w.Cell(9, 4), 0);   // plain granite: the control
+    SendDig(s, w.Cell(12, 4), 1);  // Unbreakable | SolidImpermeable, skipEvent
+  }
+}
+
 // `ModifyCell`, the three `replaceType` values and the clamp in front of them. Solid world,
 // no liquids anywhere: the add-path displacement scenarios below need fluids, but the three
 // *replacement* paths and the message's own arithmetic do not, and keeping them out means
@@ -8541,7 +8614,7 @@ static bool CheckGoldens(const char* path, bool record, const char* noncanonical
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
 
-  const char* klei_dll = "SimDLL_orig.dll";
+  const char* klei_dll = KleiSimDllPath();
   const char* mine_dll = "..\\sim\\build\\SimDLL.dll";
   const char* corpus = nullptr;
   const char* scenario = "all";
@@ -8965,6 +9038,9 @@ int main(int argc, char** argv) {
     {"modifycell", &ModifyCellPaths, 0.01,
      "ModifyCell: the three replaceType paths, both clamps, removal and the addSubType gate",
      nullptr, nullptr, 0.2f, &ModifyCellPathsTick},
+    {"digunbreakable", &DigUnbreakable, 0.01,
+     "Dig on Unbreakable cells (door opening): emptied or refused, with and without the event",
+     nullptr, nullptr, 0.2f, &DigUnbreakableTick},
     {"cellmodgas", &CellModGas, 0.01,
      "AddGas: displacement, the three-neighbour scan, and the tail that destroys mass",
      nullptr, nullptr, 0.2f, &CellModGasTick},
@@ -9122,8 +9198,56 @@ int main(int argc, char** argv) {
     Dump(dump, a, b, w.width, 0);
     bool clean = CompareUpdates(a, b, w.Count(), 0);
     int first_divergence = clean ? -1 : 0;
-    uint32_t mine_rng = mine.RandomState();
-    int mine_total = 0;
+    // `Grid.Solid` as each side's game would hold it. The game writes that array from
+    // `solidInfo` and nothing else, so a missing announcement is a game that believes a dug
+    // cell is still solid. Comparing only the COUNT, inside `CompareUpdates`, would feed
+    // `first divergence` and no verdict, and every scenario would pass "within envelope" on
+    // temperature and mass alone while an open pressure door read as solid
+    // (`digunbreakable`, tick 3: klei 4, mine 3, cell 76 -> not solid).
+    //
+    // Graded as STATE, not as lists, and outside `CompareUpdates` for the reason the chunk
+    // lists above are. Each side's announcements replay into its own map, seeded from the
+    // tick-0 elements. A cell fails on a tick when both sides hold the SAME element there and
+    // the maps differ. The same-element condition is what makes this a zero bar and not an
+    // envelope: Klei announces only on an element change, by `IsSolid` of the element
+    // (projection.h, `SolidFraction`). So two sims that agree on the element and disagree on
+    // the map have announced differently, whatever the run-to-run spread of the physics. A
+    // cell whose elements differ is already a mass/element divergence and is scored there.
+    std::vector<uint8_t> solid_map_klei(w.Count(), 0), solid_map_mine(w.Count(), 0);
+    size_t solid_wrong = 0;
+    int solid_first_tick = -1, solid_first_cell = -1;
+    bool solid_first_klei = false, solid_first_mine = false;
+    auto apply_solid = [&](const GameDataUpdate* g, std::vector<uint8_t>* m) {
+      for (int k = 0; k < g->numSolidInfo; ++k) {
+        const int c = g->solidInfo[k].cellIdx;
+        if (c >= 0 && static_cast<size_t>(c) < m->size()) (*m)[c] = g->solidInfo[k].isSolid ? 1 : 0;
+      }
+    };
+    auto score_solid = [&](const GameDataUpdate* ka, const GameDataUpdate* mb, int tick) {
+      for (size_t c = 0; c < w.Count(); ++c) {
+        if (ka->elementIdx[c] != mb->elementIdx[c]) continue;
+        if (solid_map_klei[c] == solid_map_mine[c]) continue;
+        if (solid_first_tick < 0) {
+          solid_first_tick = tick;
+          solid_first_cell = static_cast<int>(c);
+          solid_first_klei = solid_map_klei[c] != 0;
+          solid_first_mine = solid_map_mine[c] != 0;
+        }
+        ++solid_wrong;
+      }
+    };
+    if (a && b) {
+      for (size_t c = 0; c < w.Count(); ++c) {
+        const uint16_t ek = a->elementIdx[c], em = b->elementIdx[c];
+        solid_map_klei[c] = static_cast<int>(ek) < tables.count && (tables.At(ek)->state & 3) == 3;
+        solid_map_mine[c] = static_cast<int>(em) < tables.count && (tables.At(em)->state & 3) == 3;
+      }
+      apply_solid(a, &solid_map_klei);
+      apply_solid(b, &solid_map_mine);
+      score_solid(a, b, 0);
+    }
+    uint32_t klei_rng = klei.RandomState(), mine_rng = mine.RandomState();
+    int klei_total = 0, mine_total = 0;
     size_t flow_wrong = 0;
     double flow_worst = 0.0;
     int flow_worst_tick = 0;
@@ -9216,6 +9340,9 @@ int main(int argc, char** argv) {
       RecordFrameList(&g_ec_mine,
                       reinterpret_cast<const int32_t*>(b->elementChunkMeltedInfos),
                       b->numElementChunkMeltedInfos, b->numFramesProcessed);
+      apply_solid(a, &solid_map_klei);
+      apply_solid(b, &solid_map_mine);
+      score_solid(a, b, i);
       if (g_show_chunks) DumpChunks(a, b, i);
       if (g_show_messages) DumpSubstance(a, b, i);
       if (g_show_messages) DumpUnstable(a, b, i);
@@ -9308,6 +9435,18 @@ int main(int argc, char** argv) {
                                                klei_check.n[simcheck::kRed]));
         ++failures;
       }
+    }
+
+    // `Grid.Solid`, replayed from each side's `solidInfo` (see `solid_map_klei` above).
+    // Printed only on a failure, so a passing scenario's transcript is unchanged.
+    if (solid_wrong > 0) {
+      const int c = solid_first_cell;
+      printf("  SOLIDINFO FAIL: %zu cell-ticks where both sims hold the same element and the"
+             " game's Grid.Solid differs; first tick %d cell %d (%d,%d): klei %s, mine %s\n",
+             solid_wrong, solid_first_tick, c, g_grid_width ? c % g_grid_width : 0,
+             g_grid_width ? c / g_grid_width : 0,
+             solid_first_klei ? "solid" : "not solid", solid_first_mine ? "solid" : "not solid");
+      ++failures;
     }
 
     // Germs, scored on their own. The headline below is a temperature envelope, and a
@@ -9774,7 +9913,7 @@ int main(int argc, char** argv) {
       // What does Klei do to a massless cell on its first simulated frame, and are the
       // textures even populated before one has run?
       Backend probe;
-      probe.Bind(klei_dll, "probe");
+      probe.Bind(KleiSimDllPath(), "probe");
       const GameDataUpdate* s0 = Boot(&probe, tables, WorldPayload(w));
       const int c = w.Cell(11, 10);
       const auto* liq0 = static_cast<const uint8_t*>(s0->propertyTextureLiquid);

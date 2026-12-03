@@ -185,11 +185,18 @@ inline bool HasSolidPhase(const PhaseEntry* phases, int count, const ElementTabl
 }
 
 // Rule 3, with the dead band applied. `was_solid` is last frame's answer.
-inline bool ProjectSolid(float solid_fraction, uint8_t properties, bool was_solid,
-                         float solid_enter, float solid_exit) {
-  // An explicitly impermeable cell is solid regardless of what is in it — that is how
-  // the game models doors and tempshift plates, and IsSolidCell reads the flag.
-  if (properties & kSolidImpermeable) return true;
+//
+// THE CELL'S PROPERTIES ARE NOT AN INPUT. The game does not model a door as an impermeable
+// cell: `Grid.IsSolidCell` reads `Grid.Solid`, which only `solidInfo` writes, and the game's
+// rule (see `SolidFraction`) looks at the element alone. `kSolidImpermeable` (bit 4, world.h)
+// is the FALLING-SOLID barrier; gas and liquid have their own bits, 1 and 2. A pressure door
+// that opens digs its cells to gas, then sets bit 4 again (Door.SetSimState), and the game
+// announces those cells as not solid. Answering solid from the property would leave
+// `Grid.Solid` at 1 on every open door cell, so anything reading it would see the door sealed.
+// `diffsim --scenario digunbreakable` covers it: tick 3 solidInfo klei 4 (cell 76 -> not
+// solid), mine 3. diffsim grades every solidInfo entry, so a change here cannot pass silently.
+inline bool ProjectSolid(float solid_fraction, bool was_solid, float solid_enter,
+                         float solid_exit) {
   if (was_solid) return solid_fraction > solid_exit;
   return solid_fraction >= solid_enter;
 }
@@ -312,6 +319,10 @@ inline void Project(const World& w, const ElementTable& table, ProjectionBuffers
   // below has to reach it this frame and not merely whenever it is next in a dirty
   // rectangle. `kPrevRecheck` would survive the wait; the `solidInfo` announcement would be
   // a frame or more late, which is a building placing a tile and the game not hearing.
+  //
+  // A property write does not change what `ProjectSolid` answers (see `ProjectSolid`). The
+  // recheck stays: it costs one bit, and it keeps the cache sound if a property ever becomes
+  // an input.
   if (first_frame || w.StaticDirtyAll()) {
     // Row-walked rather than `Padded(i)` per cell, for the reason the main loop below is:
     // `Padded` is a 64-bit division by a runtime width, and the game grid is one contiguous
@@ -361,6 +372,10 @@ inline void Project(const World& w, const ElementTable& table, ProjectionBuffers
     // all — which is most of what makes this worth doing, since that read is a fourth
     // stream over the whole grid for a byte that almost never differs.
     //
+    // The impermeable bit is not an input, and neither is `has_mass` on a single phase (see
+    // `SolidFraction`). With one phase the answer is `IsSolid(element)` and `was_solid`, so the
+    // cache conditions below are stricter than needed. They still hold, so they stay.
+    //
     // The first term is not caution, it is the condition the argument rests on: once a cell
     // can be PART solid the fraction moves continuously, the dead band in `ProjectSolid`
     // starts doing work, and "the element did not change" stops implying "the answer did not
@@ -372,7 +387,9 @@ inline void Project(const World& w, const ElementTable& table, ProjectionBuffers
     // pressure-aware phase change creates. `!HasSolidPhase` is the
     // honest form of the requirement: `SolidFraction` is then identically 0.0, so
     // `ProjectSolid` reduces to a function of `kSolidImpermeable` and `was_solid` alone, and
-    // `kPrevRecheck` already covers the property.
+    // `kPrevRecheck` already covers the property. (The property is not an input, so a cell
+    // with no solid phase projects as not solid: a fraction of 0.0 is below both thresholds of
+    // the dead band.)
     //
     // Keeping `count == 1` as the other arm is NOT redundant, and the scoping note that first
     // described this fix got it wrong by proposing a straight substitution: a single-phase
@@ -396,8 +413,8 @@ inline void Project(const World& w, const ElementTable& table, ProjectionBuffers
     const bool solid =
         solid_unchanged
             ? was_solid
-            : ProjectSolid(SolidFraction(phases, count, table), w.Properties()[p],
-                           was_solid, solid_enter, solid_exit);
+            : ProjectSolid(SolidFraction(phases, count, table), was_solid, solid_enter,
+                           solid_exit);
 
     out->element[i] = element;
     out->mass[i] = total;

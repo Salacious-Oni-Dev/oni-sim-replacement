@@ -27,6 +27,7 @@
 #include "../abi/sim_abi.h"
 #include "../abi/sim_abi_ext.h"
 #include "gas_mixture.h"
+#include "gas_rooms.h"
 #include "physics.h"
 #include "world.h"
 
@@ -176,8 +177,12 @@ class CompactedVector {
     return handle;
   }
 
+  // No sign test, as the game's GetData: it masks the slot and compares only the low byte of
+  // `handle >> 24`. From a slot's 128th reuse its version byte is 0x80 and the handle is a
+  // negative int, which is still that object's handle; refusing it would drop every Set and
+  // Remove on it (a pipe would read 0 K and its slot would leak).
+  // -1 and -2, the game's "no handle", fail the slot bound below.
   bool Valid(int32_t handle) const {
-    if (handle < 0) return false;
     const size_t slot = static_cast<size_t>(handle & kHandleIndexMask);
     if (slot >= index_.size()) return false;
     if (version_[slot] != static_cast<uint8_t>(handle >> 24)) return false;
@@ -492,6 +497,73 @@ inline double CellExposure(const PhaseEntry& c, const ElementTable& table,
   return 1.0 - p / tun.armstrong_limit_pa;
 }
 
+// A PROMOTED GAS-MIXTURE CELL, AS THIS PASS SEES IT. `PromoteRoomAndAbsorbGas` (gas_rooms.h)
+// moves a promoted cell's gas into its mixture slots and leaves the PhaseEntry Vacuum at mass 0;
+// the slots share the PhaseEntry's temperature. A read of the PhaseEntry alone would see vacuum
+// in a promoted room: no conduction (the sweep's `c.mass <= 0` skip), no convection (ratio 0),
+// no exhaust delivery (factor 0, all of it bounced into the body), and FULL radiation to the
+// world's sink (CellExposure's `c.mass <= 0 -> 1`). A building in a promoted room would then
+// cool toward the night sink while the air around it stays warm.
+//
+// Only a cell whose PhaseEntry holds NO mass takes this view, so a cell with vanilla mass keeps
+// every read it had and a world with no promoted room -- every vanilla world -- runs the same
+// arithmetic it always did. The values are `conduct_mixture`'s (physics.h, MIXTURE CONDUCTION):
+// heat capacity = every slot's m*c, conductivity = the mass-fraction-weighted mean of the
+// species', pressure = gas::CellPressure (Dalton's sum over the slots at the shared temperature).
+//
+// THE LEDGER, as `conduct_mixture` and `MixPair`'s settle book it: the grid ledger holds
+// PhaseEntry and building-body energy, not the mixture, so heat crossing between a body and a
+// mixture cell is charged to `emittedenergy`, signed by what the grid side gained. Each site
+// below still counts the mixture's side in its own exchange bucket, so that bucket keeps meaning
+// "float rounding and clamps" and nothing else.
+struct MixtureMedium {
+  float kg = 0.0f;
+  float hc = 0.0f;
+  float k = 0.0f;
+};
+
+inline bool MixtureMediumOf(const World& w, const ElementTable& table, size_t cell,
+                            MixtureMedium* out) {
+  if (w.Phase(cell).mass > 0.0f) return false;
+  const uint8_t mask = w.GasOccupiedMask(cell);
+  if (mask == 0) return false;
+  double kg_sum = 0.0, k_sum = 0.0;
+  float hc = 0.0f;
+  for (int s = 0; s < gas::kMaxSpeciesPerCell; ++s) {
+    if (!(mask & (1u << s))) continue;
+    const float kg = w.GasMass(cell, s);
+    if (!(kg > 0.0f)) continue;
+    const Element& e = table.At(w.GasSpecies(cell, s));
+    hc += kg * e.specificHeatCapacity;
+    kg_sum += kg;
+    k_sum += static_cast<double>(kg) * e.thermalConductivity;
+  }
+  if (!(kg_sum > 0.0) || !(hc > 0.0f)) return false;
+  out->kg = static_cast<float>(kg_sum);
+  out->hc = hc;
+  out->k = static_cast<float>(k_sum / kg_sum);
+  return true;
+}
+
+// CellExposure for padded cell `cell`, reading a promoted cell's mixture instead of its empty
+// PhaseEntry: the same pressure ramp against the Armstrong limit, over Dalton's sum.
+inline double CellExposure(const World& w, size_t cell, const ElementTable& table,
+                           const Tunables& tun = g_tunables) {
+  MixtureMedium mix;
+  if (!MixtureMediumOf(w, table, cell, &mix)) return CellExposure(w.Phase(cell), table, tun);
+  const double p = static_cast<double>(gas::CellPressure(w, table, cell, tun));
+  if (p >= tun.armstrong_limit_pa) return 0.0;
+  if (p <= 0.0) return 1.0;
+  return 1.0 - p / tun.armstrong_limit_pa;
+}
+
+// A mixture cell was written: its pressures moved, so it mixes again (a sleeping one wakes, as
+// `LandMixtureCellEnergy` wakes one), and the projection republishes it.
+inline void TouchMixtureCell(World* w, gas::RoomGraph* rooms, size_t cell) {
+  gas::WakeMixtureCell(*w, rooms, cell);
+  w->MarkProjectDirty(cell);
+}
+
 // NOT KLEI'S: the CONVECTION policy, and the building convection term
 // (kSetBuildingConvection), following Stationeers' pipe <-> world convection: the exchange is
 // scaled by max(clamp01(P / OneAtmosphere), clamp01(LiquidVolumeRatio / 0.001)), once for the
@@ -603,6 +675,31 @@ inline bool DeliverCellEnergy(PhaseEntry* c, const Element& e, float kilojoules,
   return true;
 }
 
+// DeliverCellEnergy's arithmetic for a promoted cell (see MixtureMedium): the mixture's mass for
+// the minimum-mass refusal and its heat capacity for the rise, the same exhaust ceiling and the
+// same clamps, written to the shared temperature.
+inline bool DeliverMixtureEnergy(PhaseEntry* c, const MixtureMedium& m, float kilojoules,
+                                 float max_temperature, double* landed_kj,
+                                 const Tunables& tun = g_tunables) {
+  *landed_kj = 0.0;
+  if (!(m.kg > tun.cell_energy_min_mass_kg) || !(max_temperature > 0.0f) || !(m.hc > 0.0f)) {
+    return false;
+  }
+  const float t = c->temperature;
+  float next = t;
+  if (t <= max_temperature) next = max_temperature;
+  const float raised = t + kilojoules / m.hc;
+  if (raised <= next) next = raised;
+  if (next <= 0.0f || next > tun.max_temperature) {
+    if (tun.max_temperature <= next) next = tun.max_temperature;
+    if (next <= tun.cell_energy_min_temperature) next = tun.cell_energy_min_temperature;
+  }
+  if (!(next > 0.0f)) return false;
+  c->temperature = next;
+  *landed_kj = static_cast<double>(m.hc) * (static_cast<double>(next) - static_cast<double>(t));
+  return true;
+}
+
 inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
                                      BuildingState* state, float dt,
                                      std::vector<StateChangeOre>* ores, size_t ri,
@@ -610,7 +707,8 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
                                      const std::vector<uint8_t>* beam = nullptr,
                                      const uint8_t* visible = nullptr,
                                      bool debug_editing = false,
-                                     std::vector<SpawnFallingLiquidInfo>* falling = nullptr) {
+                                     std::vector<SpawnFallingLiquidInfo>* falling = nullptr,
+                                     gas::RoomGraph* rooms = nullptr) {
   BuildingEvents& ev = state->events;
   // `SimData::UpdateComponents` sits inside `UpdateData`'s region loop, so
   // this runs once per region and a building inside two of them exchanges twice. The
@@ -706,6 +804,23 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
             for (int32_t x = d.min_x; x < d.max_x; ++x) {
               const size_t i = static_cast<size_t>(y) * pw + x;
               PhaseEntry& c = cells[i];
+              MixtureMedium mix;
+              if (MixtureMediumOf(*w, table, i, &mix)) {
+                // A promoted cell: Klei's 1.5 kg factor over the mixture's mass, delivered into
+                // its heat capacity. The part that lands leaves the grid ledger for the mixture.
+                const float mf =
+                    (mix.kg < tun.exhaust_max_pressure ? mix.kg : tun.exhaust_max_pressure) /
+                    tun.exhaust_max_pressure;
+                double landed = 0.0;
+                DeliverMixtureEnergy(&c, mix, static_cast<float>(per_cell * mf),
+                                     d.exhaust_max_temperature, &landed, tun);
+                if (landed != 0.0) {
+                  delivered += landed;
+                  w->NoteEmittedEnergy(-landed);
+                  TouchMixtureCell(w, rooms, i);
+                }
+                continue;
+              }
               const float m = c.mass;
               const float factor =
                   (m < tun.exhaust_max_pressure ? m : tun.exhaust_max_pressure) /
@@ -785,9 +900,15 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
           int32_t participating = 0;
           for (int32_t y = lo_y; y < hi_y; ++y) {
             for (int32_t x = lo_x; x < hi_x; ++x) {
-              const PhaseEntry& c = cells[static_cast<size_t>(y) * pw + x];
-              if (CellHeatExchangeRatioOf(table, c.element, c.mass, c.temperature, 0.0f, tun) >
-                  0.0f) {
+              const size_t ci = static_cast<size_t>(y) * pw + x;
+              const PhaseEntry& c = cells[ci];
+              MixtureMedium mix;
+              const float r =
+                  MixtureMediumOf(*w, table, ci, &mix)
+                      ? HeatExchangeRatio(gas::CellPressure(*w, table, ci, tun), 0.0f, tun)
+                      : CellHeatExchangeRatioOf(table, c.element, c.mass, c.temperature, 0.0f,
+                                                tun);
+              if (r > 0.0f) {
                 ++participating;
               }
             }
@@ -803,12 +924,18 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
             double cells_lost = 0.0;
             for (int32_t y = lo_y; y < hi_y; ++y) {
               for (int32_t x = lo_x; x < hi_x; ++x) {
-                PhaseEntry& c = cells[static_cast<size_t>(y) * pw + x];
-                if (!(c.mass > 0.0f)) continue;
-                const float cell_hc_f = c.mass * table.At(c.element).specificHeatCapacity;
+                const size_t ci = static_cast<size_t>(y) * pw + x;
+                PhaseEntry& c = cells[ci];
+                MixtureMedium mix;
+                const bool mixed = MixtureMediumOf(*w, table, ci, &mix);
+                if (!mixed && !(c.mass > 0.0f)) continue;
+                const float cell_hc_f =
+                    mixed ? mix.hc : c.mass * table.At(c.element).specificHeatCapacity;
                 if (!(cell_hc_f > 0.0f)) continue;
                 const float ratio =
-                    CellHeatExchangeRatioOf(table, c.element, c.mass, c.temperature, 0.0f, tun);
+                    mixed ? HeatExchangeRatio(gas::CellPressure(*w, table, ci, tun), 0.0f, tun)
+                          : CellHeatExchangeRatioOf(table, c.element, c.mass, c.temperature,
+                                                    0.0f, tun);
                 if (!(ratio > 0.0f)) continue;
                 const double chc = static_cast<double>(cell_hc_f);
                 const double tb = static_cast<double>(d.temperature);
@@ -839,8 +966,14 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
                 body_gained += (static_cast<double>(new_body) - tb) * bhc;
                 c.temperature = new_cell;
                 d.temperature = new_body;
-                TransitionCell(w, table, x, y, ores, phase_rules, nullptr, visible, debug_editing,
-                               falling);
+                if (mixed) {
+                  // What the mixture gained left the grid ledger (see MixtureMedium).
+                  w->NoteEmittedEnergy(-landed);
+                  TouchMixtureCell(w, rooms, ci);
+                } else {
+                  TransitionCell(w, table, x, y, ores, phase_rules, nullptr, visible,
+                                 debug_editing, falling);
+                }
               }
             }
             w->NoteBuildingExchange(body_gained - cells_lost);
@@ -903,7 +1036,7 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
           double exposure_sum = 0.0;
           for (int32_t y = d.min_y; y < d.max_y; ++y) {
             for (int32_t x = d.min_x; x < d.max_x; ++x) {
-              exposure_sum += CellExposure(cells[static_cast<size_t>(y) * pw + x], table, tun);
+              exposure_sum += CellExposure(*w, static_cast<size_t>(y) * pw + x, table, tun);
             }
           }
           const double exposure = exposure_sum / static_cast<double>(n_cells);
@@ -920,8 +1053,15 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
             const double half_excess = 0.5 * static_cast<double>(body_hc) * (tb - ts);
             if (kj > half_excess) kj = half_excess;
             if (kj > 0.0) {
-              d.temperature = t_body - static_cast<float>(kj / static_cast<double>(body_hc));
-              w->NoteRadiatedToEnvironment(kj);
+              // BOOKED AS WHAT LANDED, the exchange's rule above: the body is a float, and a
+              // small loss on a heavy body rounds to a different delta or to none at all.
+              // Booked as asked, a run could show 29 kJ of radiation over 150 s that the
+              // buildings never lost. The write itself is unchanged.
+              const float new_body =
+                  t_body - static_cast<float>(kj / static_cast<double>(body_hc));
+              const double landed = (tb - static_cast<double>(new_body)) * body_hc;
+              d.temperature = new_body;
+              if (landed != 0.0) w->NoteRadiatedToEnvironment(landed);
             }
           }
         }
@@ -961,7 +1101,7 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
               // The texture is exposure * 255 truncated, so a fully lit cell reads 255.
               const double lit = static_cast<double>((*light)[gi]) / 255.0;
               if (lit <= 0.0) continue;
-              lit_sum += lit * CellExposure(cells[static_cast<size_t>(y) * pw + x], table, tun);
+              lit_sum += lit * CellExposure(*w, static_cast<size_t>(y) * pw + x, table, tun);
             }
           }
           if (lit_sum > 0.0) {
@@ -975,9 +1115,12 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
                                    (lit_sum / static_cast<double>(n_cells));
             const double kj = flux_kw * static_cast<double>(dt);
             if (kj > 0.0) {
-              d.temperature =
-                  d.temperature + static_cast<float>(kj / static_cast<double>(body_hc));
-              w->NoteAbsorbedFromEnvironment(kj);
+              // Booked as what landed, as the radiation above.
+              const float before = d.temperature;
+              d.temperature = before + static_cast<float>(kj / static_cast<double>(body_hc));
+              const double landed =
+                  (static_cast<double>(d.temperature) - static_cast<double>(before)) * body_hc;
+              if (landed != 0.0) w->NoteAbsorbedFromEnvironment(landed);
             }
           }
         }
@@ -998,12 +1141,18 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
         for (int32_t x = d.min_x; x < d.max_x; ++x) {
           const size_t i = static_cast<size_t>(y) * pw + x;
           PhaseEntry& c = cells[i];
-          if (c.mass <= 0.0f) continue;
+          // A promoted cell's PhaseEntry is empty and its gas is in the mixture slots (see
+          // MixtureMedium): the body conducts with the mixture, at its heat capacity and its
+          // mass-weighted conductivity. Tested only where Klei's sweep skips anyway, so every
+          // cell with mass runs Klei's arithmetic unchanged.
+          MixtureMedium mix;
+          const bool mixed = c.mass <= 0.0f && MixtureMediumOf(*w, table, i, &mix);
+          if (c.mass <= 0.0f && !mixed) continue;
           const Element& e = table.At(c.element);
 
           const float ins = static_cast<float>(insulation[i]);
           const float insulation_factor = ins * ins;
-          const float cell_hc = c.mass * e.specificHeatCapacity;
+          const float cell_hc = mixed ? mix.hc : c.mass * e.specificHeatCapacity;
           // NEUTRONIUM. `Unobtanium` ships `specificHeatCapacity: 0`, so a 2000 kg tile of it
           // passes the mass guard above with a heat capacity of exactly zero, and the
           // `t_cell - q / cell_hc` below is a 0/0. That poisons the CELL with NaN; on the next
@@ -1037,7 +1186,7 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
           // scenario that scores zero and one that scores 1e-5 and has to be argued about.
           const float source_hc = delta >= 0.0f ? cell_hc : building_hc;
           float q = source_hc * delta;
-          q *= e.thermalConductivity * d.thermal_conductivity;
+          q *= (mixed ? mix.k : e.thermalConductivity) * d.thermal_conductivity;
           q *= insulation_factor;
           q *= cell_transfer;
           q *= dt * state->temperature_scale;
@@ -1073,8 +1222,16 @@ inline void StepBuildingHeatExchange(World* w, const ElementTable& table,
           // Klei runs the transition test on the cell here, inside the sweep, so a cell a
           // building has just boiled is already the new element before the next building
           // reads it.
-          TransitionCell(w, table, x, y, ores, phase_rules, nullptr, visible, debug_editing,
-                         falling);
+          if (mixed) {
+            // What the mixture gave up crossed into the grid ledger (see MixtureMedium). An
+            // empty PhaseEntry has no phase to change.
+            w->NoteEmittedEnergy((static_cast<double>(t_cell) - static_cast<double>(new_cell)) *
+                                 static_cast<double>(cell_hc));
+            TouchMixtureCell(w, rooms, i);
+          } else {
+            TransitionCell(w, table, x, y, ores, phase_rules, nullptr, visible, debug_editing,
+                           falling);
+          }
           accumulated += q;
         }
       }

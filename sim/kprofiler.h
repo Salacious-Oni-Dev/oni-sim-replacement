@@ -28,9 +28,7 @@
 
 #pragma once
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
+#include "win32_compat.h"
 
 #include <atomic>
 #include <cstdint>

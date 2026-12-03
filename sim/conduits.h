@@ -227,6 +227,7 @@ class ConduitTemperatures {
     d.contents_mass = mass;          // ours
     d.element_idx = element_idx;     // ours
     aggregates_dirty_.store(true, std::memory_order_relaxed);
+    BookContents(ContentsKJ(d));
     return vec_.Add(d);
   }
 
@@ -238,6 +239,7 @@ class ConduitTemperatures {
     if (!d) return;
     const uint16_t element_idx = table.IndexOfHash(element_hash);
     const Element& e = table.At(element_idx);
+    const double before_kj = ContentsKJ(*d);
     d->temperature =
         temperature > g_tunables.max_temperature ? e.defaultValues.temperature : temperature;
     d->contents_heat_capacity = mass * e.specificHeatCapacity;
@@ -249,6 +251,7 @@ class ConduitTemperatures {
     d->contents_mass = mass;
     d->element_idx = element_idx;
     aggregates_dirty_.store(true, std::memory_order_relaxed);
+    BookContents(ContentsKJ(*d) - before_kj);
   }
 
   // Removal does not free the slot. It neuters the entry — a negative conduit
@@ -276,6 +279,9 @@ class ConduitTemperatures {
   }
 
   void Clear() {
+    if (ledger_on_.load(std::memory_order_relaxed)) {
+      for (const ConduitTemperatureData& d : vec_.Data()) BookContents(-ContentsKJ(d));
+    }
     vec_.Clear();
     out_temperatures_.clear();
     frozen_.clear();
@@ -302,7 +308,9 @@ class ConduitTemperatures {
   // Game thread, like every other entry point on this class: the send records it (simdll.cpp's
   // SIM_HandleMessage) and `Update` reads it, both outside the worker's frame.
   void SetStructureConvection(int32_t structure_handle, bool on) {
-    if (structure_handle < 0) return;
+    // -1 and -2 are the game's "no handle" (Sim.IsValidHandle); any other negative value is a
+    // handle whose version byte is 0x80 or more and is a real building (buildings.h Valid).
+    if (structure_handle == -1 || structure_handle == -2) return;
     if (on) {
       convecting_structures_.insert(structure_handle);
     } else {
@@ -327,7 +335,10 @@ class ConduitTemperatures {
   void ReleaseQueuedHandles() {
     release_parity_ = (release_parity_ + 1) & 1;
     std::vector<int32_t>& due = release_queue_[release_parity_];
-    for (int32_t handle : due) vec_.Remove(handle);
+    for (int32_t handle : due) {
+      if (const ConduitTemperatureData* d = vec_.Get(handle)) BookContents(-ContentsKJ(*d));
+      vec_.Remove(handle);
+    }
     due.clear();
   }
 
@@ -472,7 +483,9 @@ class ConduitTemperatures {
         next = d.temperature;
         transferred = 0.0f;
       } else {
+        const double before_kj = ContentsKJ(d);
         d.temperature = next;
+        BookContents(ContentsKJ(d) - before_kj);
       }
       out_temperatures_[out] = next;
 
@@ -747,6 +760,23 @@ class ConduitTemperatures {
     return true;
   }
 
+  // The energy ledger's `conduit_contents` bucket (SIM_DebugEnergyLedger field 47), kJ. Every
+  // write to a registered conduit's contents energy, `contents_heat_capacity * temperature`,
+  // charged as the measured before/after difference: the game's `Set` (ConduitFlow moves,
+  // merges in float through GameUtil.GetFinalTemperature, consumes and dispenses), `Add`,
+  // the release of a removed slot, `Clear`, and this manager's own exchange and MIX writes.
+  // Without it every pipe packet reads as energy appearing or vanishing, and
+  // the conduit side of the conduit <-> building exchange goes uncharged while the building
+  // side is charged through `building_energy_msg`.
+  //
+  // `Set` runs on the game's job threads, so the sum is an atomic integer of nanokilojoules
+  // (1e-6 J per charge, order-independent and so deterministic) rather than a double.
+  // Gated like MoverCharge: charged only while SIM_DebugSetEnergyLedger is on.
+  void SetLedgerEnabled(bool on) { ledger_on_.store(on, std::memory_order_relaxed); }
+  double ContentsBookedKJ() const {
+    return static_cast<double>(contents_booked_nkj_.load(std::memory_order_relaxed)) * 1e-9;
+  }
+
   // ------------------------------------------------------------- end of network extension, public
 
   // Read-only access to the registered conduits, for the energy ledger
@@ -764,6 +794,17 @@ class ConduitTemperatures {
     d->low_temp = e.lowTempTransitionIdx == 0xFFFF ? 0.0f : e.lowTemp;
     d->high_temp = e.highTempTransitionIdx == 0xFFFF ? 3.4028234663852886e+38f : e.highTemp;
   }
+
+  static double ContentsKJ(const ConduitTemperatureData& d) {
+    return static_cast<double>(d.contents_heat_capacity) * static_cast<double>(d.temperature);
+  }
+  void BookContents(double kj) {
+    if (!ledger_on_.load(std::memory_order_relaxed) || kj == 0.0 || !std::isfinite(kj)) return;
+    contents_booked_nkj_.fetch_add(static_cast<int64_t>(std::llround(kj * 1e9)),
+                                   std::memory_order_relaxed);
+  }
+  std::atomic<bool> ledger_on_{false};
+  std::atomic<int64_t> contents_booked_nkj_{0};
 
   CompactedVector<ConduitTemperatureData> vec_;
   std::vector<float> out_temperatures_;
@@ -813,6 +854,12 @@ class ConduitTemperatures {
     double trapped_gas_moles = 0.0;
     double trapped_gas_mass_temperature = 0.0;
     double liquid_volume_m3 = 0.0;
+    // The headspace's standing gas by species, so a liquid run's headspace gas is judged
+    // at its own partial pressure the way a gas run's contents are (SharePressurePa).
+    int32_t trapped_gas_species_count = 0;
+    uint16_t trapped_gas_species[ONI_CONDUIT_NET_MAX_SPECIES] = {};
+    double trapped_gas_species_mass[ONI_CONDUIT_NET_MAX_SPECIES] = {};
+    std::vector<uint16_t> trapped_gas_overflow;
   };
 
   // One pipe-to-pipe link of a mixing run, as dense positions in `vec_`, found once per update.
@@ -1016,7 +1063,9 @@ class ConduitTemperatures {
           static_cast<double>(d.temperature) +
           mix_delta_[i] / static_cast<double>(d.contents_heat_capacity));
       if (!std::isfinite(next)) continue;
+      const double before_kj = ContentsKJ(d);
       d.temperature = next;
+      BookContents(ContentsKJ(d) - before_kj);
       const size_t out = static_cast<size_t>(handles[i] & kHandleIndexMask);
       if (out < out_temperatures_.size()) out_temperatures_[out] = next;
     }
@@ -1107,6 +1156,24 @@ class ConduitTemperatures {
         if (molar > 0.0f) {
           a->trapped_gas_moles += mass * gas::kGramsPerKilogram / static_cast<double>(molar);
         }
+        int32_t slot = -1;
+        for (int32_t k = 0; k < a->trapped_gas_species_count; ++k) {
+          if (a->trapped_gas_species[k] == m.element_idx) {
+            slot = k;
+            break;
+          }
+        }
+        if (slot < 0 && a->trapped_gas_species_count < ONI_CONDUIT_NET_MAX_SPECIES) {
+          slot = a->trapped_gas_species_count++;
+          a->trapped_gas_species[slot] = m.element_idx;
+        }
+        if (slot >= 0) {
+          a->trapped_gas_species_mass[slot] += mass;
+        } else {
+          bool seen = false;
+          for (uint16_t o : a->trapped_gas_overflow) seen = seen || o == m.element_idx;
+          if (!seen) a->trapped_gas_overflow.push_back(m.element_idx);
+        }
         break;
       }
       case kStateLiquid: {
@@ -1134,6 +1201,46 @@ class ConduitTemperatures {
     const float temperature = static_cast<float>(a.trapped_gas_mass_temperature / a.trapped_gas_mass);
     return gas::PressureFromMoles(static_cast<float>(a.trapped_gas_moles), temperature,
                                   static_cast<float>(headspace));
+  }
+
+  // ONE SPECIES' OWN PRESSURE IN A POOL (Dalton), the same rule rooms use (mixture_phase.h),
+  // applied to pipes. A species' phase change is judged at its own partial pressure, not at the
+  // total gas pressure: judged at the total, 0.3 % CO2 in a 12 MPa pipe would read its dew point
+  // at 12 MPa, condense at 266 K and burst the pipe. `pool_pa` is the pool's pressure (a gas
+  // run's, or a liquid run's headspace), `species` / `species_mass` its slots and `total_moles`
+  // its moles, summed the same way. 0 when the species is not in the pool. A species with no slot
+  // (`overflow`) or no molecular mass has no known share and is judged at the pool's pressure.
+  // For a one-element run, every run a vanilla conduit builds, the share is 1 and nothing
+  // changes.
+  static float SharePressurePa(const ElementTable& table, const uint16_t* species,
+                               const double* species_mass, int32_t count,
+                               const std::vector<uint16_t>& overflow, double total_moles,
+                               uint16_t idx, float pool_pa) {
+    if (!(pool_pa > 0.0f)) return 0.0f;
+    for (int32_t k = 0; k < count; ++k) {
+      if (species[k] != idx) continue;
+      const float molar = table.MolecularMassOf(idx);
+      if (!(molar > 0.0f) || !(total_moles > 0.0)) return pool_pa;
+      const double moles = species_mass[k] * gas::kGramsPerKilogram / static_cast<double>(molar);
+      return static_cast<float>(static_cast<double>(pool_pa) * std::min(1.0, moles / total_moles));
+    }
+    for (uint16_t o : overflow) {
+      if (o == idx) return pool_pa;
+    }
+    return 0.0f;
+  }
+
+  static float RunSharePa(const ElementTable& table, const NetworkAccum& a, uint16_t idx,
+                          float run_pa) {
+    return SharePressurePa(table, a.species, a.species_mass, a.species_count, a.overflow, a.moles,
+                           idx, run_pa);
+  }
+
+  static float HeadspaceSharePa(const ElementTable& table, const NetworkAccum& a, uint16_t idx,
+                                float headspace_pa) {
+    return SharePressurePa(table, a.trapped_gas_species, a.trapped_gas_species_mass,
+                           a.trapped_gas_species_count, a.trapped_gas_overflow,
+                           a.trapped_gas_moles, idx, headspace_pa);
   }
 
   static float RunPressurePa(const TypeBinding& t, const NetworkAccum& a) {
@@ -1176,9 +1283,15 @@ class ConduitTemperatures {
       if (d.conduit_type == kConduitTypeGas) {
         const float pressure = RunPressurePa(t, a);
         if (pressure > 0.0f) {
-          ProposeContents(table, d, policy, pressure, dt, kStateGas, kStateLiquid,
-                          ONI_CONDUIT_PHASE_CONDENSE_CONTENTS);
-          ProposeTrappedEvaporation(table, d, t, policy, pressure, dt);
+          // Partial pressure for pipes: the curve at the species' own pressure, and the
+          // MinLiquidPressure floor ("can this liquid exist in this ambient at all") at the
+          // run's total, as mixture_phase.h judges a room.
+          const float own = RunSharePa(table, a, d.element_idx, pressure);
+          if (own > 0.0f && !(pressure < table.MinLiquidPressureOf(d.element_idx))) {
+            ProposeContents(table, d, policy, own, dt, kStateGas, kStateLiquid,
+                            ONI_CONDUIT_PHASE_CONDENSE_CONTENTS);
+          }
+          ProposeTrappedEvaporation(table, d, t, a, policy, pressure, dt);
         }
         continue;
       }
@@ -1188,7 +1301,7 @@ class ConduitTemperatures {
       const float headspace = HeadspacePressurePa(t, a);
       ProposeContents(table, d, policy, headspace, dt, kStateLiquid, kStateGas,
                       ONI_CONDUIT_PHASE_BOIL_CONTENTS);
-      if (headspace > 0.0f) ProposeHeadspace(table, d, t, policy, headspace, dt);
+      if (headspace > 0.0f) ProposeHeadspace(table, d, t, a, policy, headspace, dt);
     }
   }
 
@@ -1236,9 +1349,11 @@ class ConduitTemperatures {
   // CondenseHeadspaceGas: standing gas above its dew point at the headspace pressure goes back
   // into the conduit as liquid -- but only into a conduit that is empty or already carrying
   // that liquid (ConduitContents is one element), and only as far as the conduit's capacity.
+  // The dew point is read at the gas's own share of the headspace and the MinLiquidPressure
+  // floor at the headspace's total (SharePressurePa).
   void ProposeHeadspace(const ElementTable& table, const ConduitTemperatureData& d,
-                        const TypeBinding& t, const NetworkPolicy& policy, float pressure,
-                        float dt) {
+                        const TypeBinding& t, const NetworkAccum& a, const NetworkPolicy& policy,
+                        float headspace_pa, float dt) {
     const std::unordered_map<int32_t, Trapped>& store = trapped_[kConduitTypeLiquid];
     const auto it = store.find(d.cell);
     if (it == store.end()) return;
@@ -1248,6 +1363,9 @@ class ConduitTemperatures {
     const Element& g = table.At(m.element_idx);
     const uint16_t liquid = g.lowTempTransitionIdx;
     if (liquid == 0xFFFF || liquid >= table.Count() || table.Phase(liquid) != kStateLiquid) return;
+    if (headspace_pa < table.MinLiquidPressureOf(m.element_idx)) return;
+    const float pressure = HeadspaceSharePa(table, a, m.element_idx, headspace_pa);
+    if (!(pressure > 0.0f)) return;
     ElementTable::PhaseCurve curve;
     if (!table.PhaseCurveOf(m.element_idx, &curve)) return;
     const float boundary = EvaporationTemperatureClampedK(curve, pressure);
@@ -1293,9 +1411,15 @@ class ConduitTemperatures {
   // way CONDENSE_HEADSPACE runs it on the standing gas's; the boundary and latent heat are the
   // VAPOUR's curve, the one condensation used. Only into a conduit that is empty or already
   // carrying that vapour (ConduitContents is one element), and only as far as its capacity.
+  //
+  // WHICH PRESSURE: the vapour's own share of the run (SharePressurePa), the pressure
+  // CONDENSE_CONTENTS now reads, so both directions still meet at ONE boundary. Judged at the
+  // total while condensing read the share, the liquid would stand between the two for good. A
+  // run holding none of the vapour gives 0 Pa, the clamp's freezing point: liquid evaporating
+  // into a dry run, until its own vapour raises the boundary to meet it.
   void ProposeTrappedEvaporation(const ElementTable& table, const ConduitTemperatureData& d,
-                                 const TypeBinding& t, const NetworkPolicy& policy, float pressure,
-                                 float dt) {
+                                 const TypeBinding& t, const NetworkAccum& a,
+                                 const NetworkPolicy& policy, float run_pa, float dt) {
     const std::unordered_map<int32_t, Trapped>& store = trapped_[kConduitTypeGas];
     if (store.empty()) return;
     const auto it = store.find(d.cell);
@@ -1308,6 +1432,7 @@ class ConduitTemperatures {
     if (vapour == 0xFFFF || vapour >= table.Count() || table.Phase(vapour) != kStateGas) return;
     ElementTable::PhaseCurve curve;
     if (!table.PhaseCurveOf(vapour, &curve)) return;
+    const float pressure = RunSharePa(table, a, vapour, run_pa);
     const float boundary = EvaporationTemperatureClampedK(curve, pressure);
     const bool has_contents = d.contents_mass > 0.0f && !table.IsVacuum(d.element_idx);
     const float judged = has_contents ? d.temperature : m.temperature;

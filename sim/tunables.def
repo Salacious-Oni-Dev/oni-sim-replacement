@@ -366,7 +366,7 @@ TUNABLE(HydroBulkModulus, hydro_bulk_modulus, float, 0x4F032156, 1000.0f, 1.0e11
 TUNABLE(HydroReferencePa, hydro_reference_pa, float, 0x47C5E680, 0.0f, 1.0e7f, Liquid, PHYS,
         "Reference pressure for the siphon floor and confined effervescence, Pa (101325).")
 // Klei caps a liquid face at the element's viscosity per substep. Under the implicit solve that
-// cap would be the only speed limit, so it is off by default (owner, D-H2-1).
+// cap would be the only speed limit, so it is off by default.
 TUNABLE(HydroFaceCap, hydro_face_cap, int32_t, 0, 0, 1, Liquid, OURS,
         "1 = cap each implicit face transfer at the element's viscosity, as Klei does (0).")
 // Liquid layer: a mixture species whose partial pressure is above its saturation pressure condenses
@@ -420,3 +420,75 @@ TUNABLE(RoomStirMaxPressureRatio, room_stir_max_pressure_ratio, float, 0x3F99999
 // pins both modes explicitly and the new default.
 TUNABLE(FlowKeepInflow, flow_keep_inflow, int32_t, 1, 0, 1, Liquid, OURS,
         "1 = a liquid cell handed over as a falling particle keeps the inflow it took this sweep (1).")
+// CHEMISTRY (`kPhaseChemistry`, sim/chemistry.h `StepChemistry`).
+// Rows 151-153. The cell pass walks the padded grid once per ChemPeriodSeconds of sim time, as
+// effervescence walks once per its period, and runs every InSolution row to completion of its
+// limiting reactant and every Interface row at its own rate times the elapsed interval. An
+// Interface row never takes its cell-A element below ChemInterfaceFloorKg, so the pass never has to
+// empty a cell (the floor's remnant is the liquid kernels' to merge or thin out, booked there). A
+// pass whose extent comes to less than ChemMinExtentKg leaves the cell alone, so a trace of solute
+// does not cost a payment every period.
+TUNABLE(ChemPeriodSeconds, chem_period_seconds, float, 0x3E4CCCCD, 0.0f, 600.0f, Chemistry, OURS,
+        "Sim seconds between chemistry cell passes; 0 = every substep (0.2).")
+TUNABLE(ChemInterfaceFloorKg, chem_interface_floor_kg, float, 0x3DCCCCCD, 0.0f, 1000.0f, Chemistry,
+        OURS, "An Interface reaction leaves at least this much of its cell-A element (kg) (0.1).")
+TUNABLE(ChemMinExtentKg, chem_min_extent_kg, float, 0x3727C5AC, 0.0f, 1000.0f, Chemistry, OURS,
+        "A cell's reaction extent under this (kg) is skipped for the pass (1e-5).")
+// BACKWARDS PHYSICS (used by the BackwardsPhysics mod). Rows
+// 154-157. Every row defaults to off, and every site it reaches tests it before doing anything
+// else, so a world that never sets one is byte-identical to the build before them.
+//
+// GravityInverted mirrors the vertical axis for everything the grid moves by weight. Every liquid
+// runs `StepFlow`'s turn with `vy` = +1 (the per-element `kSetInvertedGravityElement` mirror,
+// widened to all of them); `DoDensityDisplacement` and `GasShuffle` look ABOVE where they looked
+// below, so a denser gas or liquid rises past a lighter one and a hotter cell sinks; the
+// full-cell overflow of `StepLiquidDisplacement` pushes down instead of up; an unstable solid is
+// walked UP through the grid by `UnstableFallSwap` instead of being handed to the game as a
+// falling entity (whose managed physics would drop it); and no liquid is ever handed to the game
+// as a falling particle (`SpawnFallingLiquid` and the condensation drop refuse), because the
+// game's particle falls down. Hydrostatics (`StepHydrostatic`) stands down while it is on: its
+// columns are built bottom-up and it would fight the mirrored pour.
+TUNABLE(GravityInverted, gravity_inverted, int32_t, 0, 0, 1, Gravity, OURS,
+        "1 = gravity points up: liquids and dense gases pool on ceilings, sand falls up (0).")
+// ReverseHeatFlow runs cell-to-cell conduction backwards: a pair whose difference is inside
+// (MinConductionDelta, ReverseHeatMaxDelta) moves heat from its COLDER cell to its hotter one, by
+// the same conductivity, the same quarter clamp and the same equal-and-opposite energy as the
+// forward exchange, so energy is conserved and only entropy runs backwards. The cap is what keeps
+// it from running away: the step is limited so the pair's difference never passes the cap, and a
+// pair already past it conducts forwards, so every gradient settles at the cap instead of growing
+// without bound. A uniform region stays uniform (the dead zone still refuses it).
+TUNABLE(ReverseHeatFlow, reverse_heat_flow, int32_t, 0, 0, 1, Heat, OURS,
+        "1 = heat flows from cold cells to hot ones, up to ReverseHeatMaxDelta (0).")
+TUNABLE(ReverseHeatMaxDelta, reverse_heat_max_delta, float, 0x42480000, 0.0f, 10000.0f, Heat,
+        OURS, "K a reversed-conduction pair may be driven apart to; past it, heat flows forwards (50).")
+// ReversePhaseChanges swaps the TARGET of each transition and keeps its threshold: a cell past
+// its highTemp goes to its lowTempTransition (water boiled past 373 K freezes to ice) and one past
+// its lowTemp goes to its highTempTransition (water chilled past 273 K boils to steam). Only an
+// element with BOTH transitions changes; one with a single transition never changes at all while
+// this is on, so the ice and steam it makes stay as they are and nothing flips back and forth
+// across a line. The thresholds are the vanilla ones, so a world that was settled before it is
+// switched on is still settled after.
+TUNABLE(ReversePhaseChanges, reverse_phase_changes, int32_t, 0, 0, 1, Phase, OURS,
+        "1 = heating past the boiling point freezes, chilling past the freezing point boils (0).")
+// Phase H4, gas on liquid: a
+// FREE surface feels the whole gas pocket over it: the connected gas
+// and vacuum cells above the surface are flooded into one pocket, and the surface reads that
+// pocket's pressure, p_s = P_pocket - HydroReferencePa, the kernel's gauge frame, so gas at exactly
+// the reference reads as today. P_pocket is the mean over the pocket's cells, the empty share of
+// each top it covers counted as volume at zero pressure; a vacuum pocket reads -HydroReferencePa,
+// absolute zero. At 0 the surface pressure is 0 and the kernel is bit-identical to the uncoupled one.
+// Appended at the end, not beside the other Hydro rows: rows are append-only (above).
+TUNABLE(HydroGasCoupling, hydro_gas_coupling, int32_t, 0, 0, 1, Liquid, PHYS,
+        "1 = gas pressure above a free liquid surface pushes on the liquid (0).")
+// RoomAbsorbVanillaGas (id 159, after HydroGasCoupling 158; rows are append-only): before every
+// mixing tick, any VANILLA
+// gas in a promoted room's open cells moves into that room's mixture (gas_rooms.h,
+// `AbsorbVanillaGasInOwnedRooms`), the same move `PromoteRoomAndAbsorbGas` makes at promotion and
+// booked the same way. Native writers that place gas with no room in hand (a liquid's off-gas,
+// sublimation, a falling liquid's displaced gas) otherwise leave gas there that every mixture
+// reader ignores and the mixture-only vent cannot draw, so an airlock would never drain. At 0
+// a promoted room keeps whatever vanilla gas reaches it (vftest's promotion-gate
+// arms run there, since they hold vanilla gas in a promoted room on purpose). A world with no
+// promoted room never reads it.
+TUNABLE(RoomAbsorbVanillaGas, room_absorb_vanilla_gas, int32_t, 1, 0, 1, Mixture, OURS,
+        "1 = vanilla gas reaching a promoted room joins its mixture each mixing tick (1).")

@@ -148,12 +148,35 @@ inline void SetCellDisease(const CellModContext& cm, size_t cell, uint8_t idx, i
 // here pours a non-negative amount in, so the branch only ever fires on a cell that is
 // already empty and already cold, where all three of its writes are no-ops. Ablating it
 // scores nothing, and that is the honest reading rather than a gap in the scenario.
+// Drain-side movers do not carry the live room graph. Most film writes need only the
+// volume check; reconstruct connectivity only for an actual attempted gas evacuation.
+//
+// Every write in this file is SOURCELESS: its callers are void and have already given the
+// mass up (a drop landing, a building's output, a displacement's remainder), so a refusal
+// here would delete it. A failed evacuation therefore does not stop the write. The slots stay
+// parked in a cell with no headspace (GasVolume 0: pressure 0, MixPair and StirPair skip it)
+// and `EvictMixtureFromCondensedCells` retries with the live graph at the next mixing tick;
+// `SettleResidentGas` blends their heat meanwhile. Refusal is for movers whose source keeps
+// its mass (StepFlow, the displacement preflights, the swaps). The wake is deferred because
+// the graph here is not the live one (`EvictMixture`).
+inline void AdmitCellMod(const CellModContext& cm, size_t cell, uint16_t element, float mass) {
+  if (!cm.w->GasOccupiedMask(cell)) return;
+  if (gas::GasVolumeForLiquid(*cm.elements, element, mass) > 0.0f) return;
+  gas::RoomGraph graph = gas::BuildRoomGraph(*cm.w, *cm.elements,
+                                            cm.w->GameWidth(), cm.w->GameHeight());
+  gas::EvictMixture(*cm.w, *cm.elements, &graph, cell, cm.rotation, true);
+}
+
 inline void AddMassTemperatureDisease(const CellModContext& cm, size_t cell, float amount,
                                       float src_temp, uint8_t disease_idx,
                                       int32_t disease_count) {
   World* w = cm.w;
-  const CellEnergyCharge energy(cm, cell);
   PhaseEntry& c = w->Phase(cell);
+  AdmitCellMod(cm, cell, c.element, c.mass + amount);
+  const double resident_hc = gas::GasHeatCapacity(*w, *cm.elements, cell);
+  const float resident_t = c.temperature;
+  {
+  const CellEnergyCharge energy(cm, cell);
   const float before = c.mass;
   const float total = before + amount;
   if (total > 0.0f) {
@@ -169,6 +192,8 @@ inline void AddMassTemperatureDisease(const CellModContext& cm, size_t cell, flo
   }
   w->NoteModified(c.mass - before);
   w->MarkProjectDirty(cell);
+  }
+  gas::SettleResidentGas(*w, *cm.elements, cell, resident_hc, resident_t);
 }
 
 // `CellSOA::SwapCells` now lives in `physics.h`, where the swap sites that need it are.
@@ -205,18 +230,25 @@ inline bool DisplaceLiquidSimple(const CellModContext& cm, size_t cell, uint16_t
   if (n == 0) return false;
 
   const float share = cells[cell].mass / static_cast<float>(n);
+  // Preflight every receiver before splitting anything; full receivers leave the source intact.
+  for (int j = 0; j < n; ++j) {
+    const size_t c = taking[j];
+    if (w->GasOccupiedMask(c) && !(gas::GasVolumeForLiquid(*cm.elements, element,
+        (cells[c].element == element ? cells[c].mass : 0.0f) + share) > 0.0f)) return false;
+  }
   const int32_t germs = (w->Disease()[cell].count - 1 + n) / n;
   const float temp = cells[cell].temperature;
   const uint8_t disease_idx = w->DiseaseIdx(cell);
   for (int i = 0; i < n; ++i) {
     const size_t c = taking[i];
+    if (w->GasOccupiedMask(c)) cells[c].element = element;
     AddMassTemperatureDisease(cm, c, share, temp, disease_idx, germs);
     // Layer C: each taker gets an equal share of the liquid, so an equal share of what it
     // carries -- 1/(n-i) of what is still here, which is 1/n of the original every time.
     w->PayloadMove(cell, c, 1.0f / static_cast<float>(n - i));
     // Odour: the same split for a gas-carried amount. A cell is liquid or gas, so at
     // most one of the two lists holds anything here and the other call is its gate returning.
-    w->GasPayloadMove(cell, c, 1.0f / static_cast<float>(n - i));
+    if (!w->GasOccupiedMask(cell)) w->GasPayloadMove(cell, c, 1.0f / static_cast<float>(n - i));
     // Charged on its own, outside the merge above: this write changes the specific heat
     // capacity under mass that has already been added, so the cell's energy moves with no
     // mass moving at all.
@@ -371,6 +403,20 @@ inline void AddIntoBlockedCell(const CellModContext& cm, size_t cell, uint16_t e
                                int32_t disease_count, bool blank_fully) {
   World* w = cm.w;
   PhaseEntry& c = w->Phase(cell);
+  if (mass >= c.mass) AdmitCellMod(cm, cell, element, mass - c.mass);
+  {
+    // Mass accounting: offered minus landed, which is the same amount of each side --
+    // min(incoming, resident) of the incoming never arrives, and as much of the resident is
+    // destroyed. Books only; the function below is Klei's, unchanged.
+    const float lost = mass < c.mass ? mass : c.mass;
+    const double lost_kg = lost > 0.0f ? static_cast<double>(lost) : 0.0;
+    const ElementTable& t = *cm.elements;
+    const double kj = lost_kg * (static_cast<double>(t.At(element).specificHeatCapacity) *
+                                     static_cast<double>(temperature) +
+                                 static_cast<double>(t.At(c.element).specificHeatCapacity) *
+                                     static_cast<double>(c.temperature));
+    w->NoteBlockedDestroyed(2.0 * lost_kg, kj);
+  }
   // Layer C: whatever of the resident is destroyed here takes its share of any liquid payload
   // out of the grid with it -- all of it when the resident is emptied below.
   w->PayloadRelease(cell, mass < c.mass ? mass / c.mass : 1.0f, c.temperature,
@@ -390,7 +436,7 @@ inline void AddIntoBlockedCell(const CellModContext& cm, size_t cell, uint16_t e
     const CellEnergyCharge energy(cm, cell);
     c.element = element;
     c.mass = 0.0f;
-    c.temperature = 0.0f;
+    if (!w->GasOccupiedMask(cell)) c.temperature = 0.0f;
     w->NoteModified(-displaced);
   }
   const float remaining = mass - displaced;
@@ -569,6 +615,7 @@ inline void AddLiquid(const CellModContext& cm, size_t cell, uint16_t element, f
   }
 
   if (room) {
+    AdmitCellMod(cm, target, element, cells[target].mass + mass);
     {
       const CellEnergyCharge energy(cm, target);
       cells[target].element = element;
@@ -645,11 +692,19 @@ inline void AddSolid(const CellModContext& cm, size_t cell, uint16_t element, fl
     const uint16_t here = cells[c].element;
     if (t.Phase(here) == kStateSolid) continue;
     if (here == t.VoidIndex()) return;
+    // The shared temperature a film's resident gas holds, taken before the displacement can
+    // write the cell.
+    const float resident_t = cells[c].temperature;
     if (t.Phase(here) == kStateGas) {
       DisplaceGasFromDrain(cm, c, here);
     } else if (t.Phase(here) == kStateLiquid) {
       DisplaceLiquid(cm, c, here);
     }
+    AdmitCellMod(cm, c, element, mass);
+    // Whatever gas the evacuation could not move stays parked here; the overwrite below sets
+    // the solid's temperature, so the parked gas's heat is put back after it.
+    const double resident_hc = gas::GasHeatCapacity(*w, *cm.elements, c);
+    {
     // An overwrite, not an add: the mass is written straight over whatever the
     // displacement left behind.
     const CellEnergyCharge energy(cm, c);
@@ -660,6 +715,8 @@ inline void AddSolid(const CellModContext& cm, size_t cell, uint16_t element, fl
     w->NoteModified(cells[c].mass - before);
     w->MarkProjectDirty(c);
     w->TouchSubstance(c);
+    }
+    gas::SettleResidentGas(*w, *cm.elements, c, resident_hc, resident_t);
     SetCellDisease(cm, c, disease_idx, disease_count);
     return;
   }
@@ -720,7 +777,11 @@ inline void ReplaceAndDisplaceElementAt(const CellModContext& cm, size_t cell,
   c.element = element;
   if (t.Phase(element) == kStateVacuum) mass = 0.0f;
   c.mass = mass;
-  if (t.Phase(element) == kStateVacuum) temperature = 0.0f;
+  // Vacuum is 0 K -- unless the cell still carries mixture slots, which share this temperature
+  // and would lose their heat with it (the same rule as ApplyDig's).
+  if (t.Phase(element) == kStateVacuum) {
+    temperature = w->GasOccupiedMask(cell) != 0 ? c.temperature : 0.0f;
+  }
   // Unconditional here, unlike the caller's clamp, which only fires on the warning path.
   if (temperature >= g_tunables.cellmod_max_temperature) {
     temperature = g_tunables.cellmod_max_temperature;

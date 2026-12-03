@@ -110,6 +110,10 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
                             const DiseaseTable* diseases = nullptr) {
   const Tunables tun = g_tunables;  // tunables.h, THE ONE RULE
   if (tun.hydrostatics_enabled == 0) return;
+  // BACKWARDS PHYSICS (tunables.def `GravityInverted`): the columns below are built bottom-up,
+  // and `StepFlow` gives every liquid vanilla's mirrored pour while gravity points up
+  // (`hydro_same_liquid` there is false for an inverted liquid), so this pass stands down.
+  if (tun.gravity_inverted != 0) return;
 
   HydroState& h = Hydro();
   const World::PaddedRect& r = w->PaddedRegion(ri);
@@ -128,6 +132,7 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
   if (h.surface.size() != n) h.surface.assign(n, -1.0f);
   if (h.confined.size() != n) h.confined.assign(n, 0);
   if (h.top_pa.size() != n) h.top_pa.assign(n, 0.0f);
+  if (tun.hydro_gas_coupling != 0 && h.surf_pa.size() != n) h.surf_pa.assign(n, 0.0f);
   h.segs.clear();
   h.moves.clear();
 
@@ -157,42 +162,372 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
       h.surface[c] = -1.0f;
       h.confined[c] = 0;
       h.top_pa[c] = 0.0f;
+      if (!h.surf_pa.empty()) h.surf_pa[c] = 0.0f;
     }
   }
-  for (int32_t x = r.x0; x < r.x1; ++x) {
-    int32_t y = r.y0;
-    while (y < r.y1) {
-      if (!wet(at(x, y))) {
-        ++y;
+  // Row by row, the grid's memory order (RW-PERF-1: the column walk this replaces strided one
+  // padded row per cell over the whole region and was the solver's largest pass on Cantaloupe,
+  // 1.29 of 3.95 ms a frame). Each column keeps its open segment; a dry cell closes it. Every
+  // segment's room is summed bottom to top as the column walk summed it, so it is bit-identical.
+  const int32_t rw = r.x1 - r.x0;
+  h.col_open.assign(static_cast<size_t>(std::max(rw, 0)), -1);
+  h.segs_rows.clear();
+  for (int32_t y = r.y0; y < r.y1; ++y) {
+    for (int32_t x = r.x0; x < r.x1; ++x) {
+      const size_t c = at(x, y);
+      int32_t& open = h.col_open[static_cast<size_t>(x - r.x0)];
+      if (!wet(c)) {
+        open = -1;
         continue;
       }
-      HydroState::Segment s{x, y, y, false, 0.0};
-      while (y + 1 < r.y1 && wet(at(x, y + 1))) ++y;
-      s.y1 = y;
-      const size_t top = at(x, s.y1);
-      // Solver 1 reads a top within 0.1% of rho as full: the solve's transfers are floats, and
-      // a confined pipe whose top came back 0.01 kg short read FREE, lost its tension and drained
-      // a running siphon back into its source. The shortfall is a signed excess the solve refills.
-      const double full_at = rho_of(cells[top].element) * (tun.hydro_solver != 0 ? 0.999 : 1.0);
-      const bool top_full = static_cast<double>(cells[top].mass) >= full_at;
-      bool open_above = false;
-      if (s.y1 + 1 < r.y1) {
-        const size_t above = at(x, s.y1 + 1);
-        open_above = table.Phase(cells[above].element) <= kStateGas &&
-                     !(props[above] & kLiquidImpermeable);
+      if (open < 0) {
+        open = static_cast<int32_t>(h.segs_rows.size());
+        h.segs_rows.push_back(HydroState::Segment{x, y, y, false, 0.0});
       }
-      s.confined = top_full && !open_above;
-      if (s.confined) {
-        for (int32_t yy = s.y0; yy <= s.y1; ++yy) {
-          const size_t c = at(x, yy);
-          s.room += std::max(0.0, rho_of(cells[c].element) - static_cast<double>(cells[c].mass));
+      HydroState::Segment& s = h.segs_rows[static_cast<size_t>(open)];
+      s.y1 = y;
+      s.room += std::max(0.0, rho_of(cells[c].element) - static_cast<double>(cells[c].mass));
+      h.seg_of[c] = open;
+    }
+  }
+  // Back into column order (x, then y0): a stable counting sort by column, since the row walk
+  // opens a column's segments bottom to top. Indices then match the column walk's.
+  h.col_start.assign(static_cast<size_t>(std::max(rw, 0)) + 1, 0);
+  for (const HydroState::Segment& s : h.segs_rows) ++h.col_start[static_cast<size_t>(s.x - r.x0) + 1];
+  for (int32_t i = 0; i < rw; ++i) h.col_start[static_cast<size_t>(i) + 1] += h.col_start[static_cast<size_t>(i)];
+  h.segs.resize(h.segs_rows.size());
+  h.seg_remap.resize(h.segs_rows.size());
+  for (size_t k = 0; k < h.segs_rows.size(); ++k) {
+    const int32_t idx = h.col_start[static_cast<size_t>(h.segs_rows[k].x - r.x0)]++;
+    h.seg_remap[k] = idx;
+    h.segs[static_cast<size_t>(idx)] = h.segs_rows[k];
+  }
+  for (HydroState::Segment& s : h.segs) {
+    const size_t top = at(s.x, s.y1);
+    // Solver 1 reads a top within 0.1% of rho as full: the solve's transfers are floats, and
+    // a confined pipe whose top came back 0.01 kg short read FREE, lost its tension and drained
+    // a running siphon back into its source. The shortfall is a signed excess the solve refills.
+    const double full_at = rho_of(cells[top].element) * (tun.hydro_solver != 0 ? 0.999 : 1.0);
+    const bool top_full = static_cast<double>(cells[top].mass) >= full_at;
+    bool open_above = false;
+    if (s.y1 + 1 < r.y1) {
+      const size_t above = at(s.x, s.y1 + 1);
+      open_above = table.Phase(cells[above].element) <= kStateGas &&
+                   !(props[above] & kLiquidImpermeable);
+    }
+    s.confined = top_full && !open_above;
+    if (!s.confined) s.room = 0.0;  // room is a confined segment's only
+    s.surf_pa = 0.0;
+    s.pocket = -1;
+  }
+  for (int32_t y = r.y0; y < r.y1; ++y) {
+    for (int32_t x = r.x0; x < r.x1; ++x) {
+      int32_t& so = h.seg_of[at(x, y)];
+      if (so >= 0) so = h.seg_remap[static_cast<size_t>(so)];
+    }
+  }
+
+  // ---- 1b (H4). gas pockets over the free surfaces ----------------------------------------
+  // PHASE H4 (`HydroGasCoupling`).
+  // A FREE top feels the pressure of the whole gas POCKET over it: the connected gas and vacuum
+  // cells above it, bounded by solids, gas-impermeable cells, liquid and the region's edge. The
+  // pocket's pressure is ideal gas over its whole volume, sum(n R T) / V, which is the mean of its
+  // cells' `gas::CellPressure` with V counting the empty part of every partial top under it too.
+  // NOT the cell directly above: ONI gas spreads cell to cell far slower than the solve moves water, and a moving
+  // surface sweeps a pocket's gas into one cell through `DisplaceGas`; read cell by cell the
+  // surface then sees the vacuum under that pile, and a gas manometer flipped 857 times without
+  // settling (hydrotest, H4 arms). A real pocket is uniform at the speed water moves.
+  // In the kernel's gauge frame: surf_pa = p_abs - HydroReferencePa, so gas at exactly the
+  // reference reads as an uncoupled surface does; a vacuum pocket reads -reference, absolute zero. A partial top
+  // under a solid joins the gas beside it, or is its own vacuum pocket when there is none
+  // (below). A top at the region's edge keeps 0.
+  if (tun.hydro_gas_coupling != 0) {
+    if (h.pocket_of.size() != n) h.pocket_of.assign(n, -1);
+    h.pockets.clear();
+    h.pocket_cells_touched.clear();
+    auto gas_cell = [&](size_t c) {
+      return table.Phase(cells[c].element) <= kStateGas && !(props[c] & kGasImpermeable);
+    };
+    auto cell_pa = [&](size_t c) -> double {
+      if (w->GasOccupiedMask(c) != 0) return static_cast<double>(gas::CellPressure(*w, table, c, tun));
+      const PhaseEntry& e = cells[c];
+      if (table.IsVacuum(e.element) || !(e.mass > 0.0f)) return 0.0;
+      const float molar = table.MolecularMassOf(e.element);
+      if (!(molar > 0.0f)) return 0.0;
+      return static_cast<double>(gas::PressureFromMoles(e.mass * gas::kGramsPerKilogram / molar,
+                                                         e.temperature, tun.cell_volume_m3,
+                                                         tun.gas_constant_r));
+    };
+    // A FREE segment's PARTIAL top cell: its empty part is gas space, so the flood crosses it.
+    auto open_top = [&](size_t c) {
+      const int32_t so = h.seg_of[c];
+      if (so < 0) return false;
+      const HydroState::Segment& o = h.segs[static_cast<size_t>(so)];
+      return !o.confined && at(o.x, o.y1) == c &&
+             static_cast<double>(cells[c].mass) < rho_of(cells[c].element);
+    };
+    size_t pocket_gas_cells = 0;
+    // Flood the pocket that holds gas cell `seed`, breadth first in a fixed neighbour order
+    // (deterministic), unless an earlier top already flooded it; returns its id. The flood also
+    // crosses the empty part of every partial top it meets, as a connector only (the pass that
+    // gives the top its pocket counts that volume): a drained pipe cell beside a reservoir's last,
+    // partial row is the reservoir's air, not a vacuum of its own. Before this the big siphon's
+    // dry intake (43,9), vacuum between the reservoir's partial top (42,9) and the up leg, flooded
+    // as a 1-cell vacuum pocket (hydrotest, scenario 3, gas on).
+    auto pocket_from = [&](size_t seed) -> int32_t {
+      if (h.pocket_of[seed] >= 0) return h.pocket_of[seed];
+      const int32_t id = static_cast<int32_t>(h.pockets.size());
+      h.pockets.push_back(HydroState::Pocket{});
+      HydroState::Pocket& pk = h.pockets.back();
+      h.pocket_queue.clear();
+      h.pocket_queue.push_back(seed);
+      h.pocket_of[seed] = id;
+      h.pocket_cells_touched.push_back(seed);
+      for (size_t qi = 0; qi < h.pocket_queue.size(); ++qi) {
+        const size_t c = h.pocket_queue[qi];
+        if (gas_cell(c)) {
+          pk.pa_sum += cell_pa(c);
+          pk.cells += 1.0;
+          ++pocket_gas_cells;
+        }
+        const int32_t cx = static_cast<int32_t>(c % static_cast<size_t>(pw));
+        const int32_t cy = static_cast<int32_t>(c / static_cast<size_t>(pw));
+        const int32_t nb[4][2] = {{cx, cy + 1}, {cx - 1, cy}, {cx + 1, cy}, {cx, cy - 1}};
+        for (const auto& q : nb) {
+          if (q[0] < r.x0 || q[0] >= r.x1 || q[1] < r.y0 || q[1] >= r.y1) continue;
+          const size_t d = at(q[0], q[1]);
+          if (h.pocket_of[d] >= 0 || !(gas_cell(d) || open_top(d))) continue;
+          h.pocket_of[d] = id;
+          h.pocket_cells_touched.push_back(d);
+          h.pocket_queue.push_back(d);
         }
       }
-      const int32_t idx = static_cast<int32_t>(h.segs.size());
-      for (int32_t yy = s.y0; yy <= s.y1; ++yy) h.seg_of[at(x, yy)] = idx;
-      h.segs.push_back(s);
-      ++y;
+      return id;
+    };
+    auto top_fill = [&](const HydroState::Segment& s) {
+      const size_t top = at(s.x, s.y1);
+      return static_cast<double>(cells[top].mass) / rho_of(cells[top].element);
+    };
+    // The FREE segment whose PARTIAL top is cell (x, y), or -1: its empty part is open sideways.
+    auto side_top = [&](int32_t x, int32_t y) -> int32_t {
+      if (x < r.x0 || x >= r.x1) return -1;
+      const int32_t so = h.seg_of[at(x, y)];
+      if (so < 0) return -1;
+      const HydroState::Segment& o = h.segs[static_cast<size_t>(so)];
+      if (o.confined || o.y1 != y || !(top_fill(o) < 1.0)) return -1;
+      return so;
+    };
+    // Pass 1: a top open to a gas cell. The pocket the empty part of the top cell opens into: the
+    // gas over it, else the gas beside it (left, then right). A partial top under a solid is still
+    // open to a gas cell at its own height -- the big siphon's outlet, a pipe cell under the wall's
+    // granite with the basin's air beside it, read as its own vacuum (-101325 Pa) on the substep
+    // the valve opened and parted the down leg twice (hydrotest, H4 big siphon).
+    h.pocket_wait.clear();
+    for (size_t si = 0; si < h.segs.size(); ++si) {
+      HydroState::Segment& s = h.segs[si];
+      if (s.confined || s.y1 + 1 >= r.y1) continue;
+      size_t seed = at(s.x, s.y1 + 1);
+      if (h.pocket_of[at(s.x, s.y1)] >= 0) {
+        seed = at(s.x, s.y1);  // crossed by an earlier flood: already that pocket's space
+      } else if (!gas_cell(seed)) {
+        seed = n;
+        if (s.x - 1 >= r.x0 && gas_cell(at(s.x - 1, s.y1))) {
+          seed = at(s.x - 1, s.y1);
+        } else if (s.x + 1 < r.x1 && gas_cell(at(s.x + 1, s.y1))) {
+          seed = at(s.x + 1, s.y1);
+        }
+      }
+      if (seed == n) {
+        h.pocket_wait.push_back(static_cast<int32_t>(si));
+        continue;
+      }
+      s.pocket = pocket_from(seed);
+      h.pockets[static_cast<size_t>(s.pocket)].cells += std::max(0.0, 1.0 - top_fill(s));
     }
+    // Pass 2: a partial top under a solid with a PARTIAL top beside it (left, then right) shares
+    // that top's pocket: the empty parts of the two cells are one space. Chained until nothing
+    // changes, so a half-full pipe under rock reads the gas at whichever end it reaches. Before
+    // this the showcase siphon's outlet (40,4), under granite, read as its own vacuum the substep
+    // `StepFlow` put 125 kg into the basin cell beside it: at -101325 Pa it drew that water and
+    // the down leg into itself (2052 kg) and the siphon never ran (hydrotest, showcase canvas H4).
+    // A run touching two pockets joins the first it finds (left first, lowest segment first).
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (int32_t& wi : h.pocket_wait) {
+        if (wi < 0) continue;
+        HydroState::Segment& s = h.segs[static_cast<size_t>(wi)];
+        for (const int32_t nx : {s.x - 1, s.x + 1}) {
+          const int32_t o = side_top(nx, s.y1);
+          if (o < 0 || h.segs[static_cast<size_t>(o)].pocket < 0) continue;
+          s.pocket = h.segs[static_cast<size_t>(o)].pocket;
+          h.pockets[static_cast<size_t>(s.pocket)].cells += std::max(0.0, 1.0 - top_fill(s));
+          wi = -1;
+          grew = true;
+          break;
+        }
+      }
+    }
+    // Pass 3: what is left is shut in by solid or full liquid all round. Each run of such tops
+    // side by side is ONE vacuum pocket (ONI keeps one element per cell, so the empty part of a
+    // cell holds no gas): a barometer's column, broken under its cap, stands under absolute zero.
+    // UNLESS the liquid under the cap opens sideways into gas lower down: a full cell of the same
+    // body (not a surface) with a gas or vacuum cell beside it, or the empty part of a partial top
+    // that already has its pocket. A cell is a metre wide, so gas
+    // enters such an opening and rises to the cap: the run reads that gas's pocket, its empty part
+    // counted in the pocket's volume. Before this the big siphon, drained, hung its up leg (44,
+    // 9..16) under a vacuum cap with its foot open to the reservoir's air through the dry intake
+    // (43,9), its last water a partial top under the reservoir's air: the crest never emptied and
+    // the reservoir drained to a 0.05-row film (hydrotest, scenario 3, gas on); with gas off
+    // the cap read 0 and the tube broke at the same substep.
+    // A barometer's foot stands in its basin (the basin's surface is a top, not a side opening), so
+    // it still stands under absolute zero. The walk crosses into a same-liquid column only under
+    // that column's ceiling (gas in it rises there otherwise), in a fixed order, and caches its
+    // answer per segment for the pass.
+    if (h.vent_seen.size() < h.segs.size()) {
+      h.vent_seen.resize(h.segs.size(), 0u);
+      h.vent_known.resize(h.segs.size(), 0u);
+      h.vent_pocket.resize(h.segs.size(), -1);
+    }
+    if (++h.vent_pass == 0u) {
+      std::fill(h.vent_known.begin(), h.vent_known.end(), 0u);
+      h.vent_pass = 1u;
+    }
+    // A walk's answer is kept for its start segment; a NONE also for every segment it visited
+    // (what those reach is a subset of what the start reaches: the crossings are one-way).
+    auto vent_of = [&](int32_t s0) -> int32_t {
+      if (h.vent_known[static_cast<size_t>(s0)] == h.vent_pass) return h.vent_pocket[static_cast<size_t>(s0)];
+      if (++h.vent_gen == 0u) {
+        std::fill(h.vent_seen.begin(), h.vent_seen.end(), 0u);
+        h.vent_gen = 1u;
+      }
+      h.vent_queue.clear();
+      h.vent_queue.push_back(s0);
+      h.vent_seen[static_cast<size_t>(s0)] = h.vent_gen;
+      int32_t found = -1;
+      for (size_t qi = 0; qi < h.vent_queue.size() && found < 0; ++qi) {
+        const HydroState::Segment& q = h.segs[static_cast<size_t>(h.vent_queue[qi])];
+        const int32_t ytop = q.confined ? q.y1 : q.y1 - 1;  // a FREE top is a surface, not an opening
+        for (int32_t y = q.y0; y <= ytop && found < 0; ++y) {
+          const uint16_t el = cells[at(q.x, y)].element;
+          for (const int32_t nx : {q.x - 1, q.x + 1}) {
+            if (nx < r.x0 || nx >= r.x1) continue;
+            const size_t d = at(nx, y);
+            if (gas_cell(d)) {
+              found = pocket_from(d);
+              break;
+            }
+            const int32_t o = h.seg_of[d];
+            if (o >= 0 && open_top(d) && h.segs[static_cast<size_t>(o)].pocket >= 0) {
+              found = h.segs[static_cast<size_t>(o)].pocket;  // the empty part of a partial top
+              break;
+            }
+            // Gas in a neighbouring column rises in it; it comes sideways into this one only from
+            // under that column's ceiling (the cell over (nx, y) neither gas nor liquid). Before
+            // this the walk went from the H4 barometer's tube into its open basin and vented
+            // through the basin's own uneven surface ((8,6) beside the lower top (9,6)): the
+            // column fell to the basin (hydrotest, H4 barometer, with pass 4).
+            if (y + 1 >= r.y1) continue;
+            const size_t up = at(nx, y + 1);
+            if (gas_cell(up) || h.seg_of[up] >= 0) continue;
+            if (o >= 0 && h.vent_seen[static_cast<size_t>(o)] != h.vent_gen && cells[d].element == el) {
+              h.vent_seen[static_cast<size_t>(o)] = h.vent_gen;
+              h.vent_queue.push_back(o);
+            }
+          }
+        }
+      }
+      if (found < 0) {
+        for (const int32_t v : h.vent_queue) {
+          h.vent_known[static_cast<size_t>(v)] = h.vent_pass;
+          h.vent_pocket[static_cast<size_t>(v)] = -1;
+        }
+      } else {
+        h.vent_known[static_cast<size_t>(s0)] = h.vent_pass;
+        h.vent_pocket[static_cast<size_t>(s0)] = found;
+      }
+      return found;
+    };
+    for (const int32_t wi : h.pocket_wait) {
+      if (wi < 0) continue;
+      if (h.segs[static_cast<size_t>(wi)].pocket >= 0) continue;
+      int32_t id = vent_of(wi);
+      if (id < 0) {
+        id = static_cast<int32_t>(h.pockets.size());
+        h.pockets.push_back(HydroState::Pocket{});
+      }
+      HydroState::Segment& s = h.segs[static_cast<size_t>(wi)];
+      s.pocket = id;
+      h.pockets[static_cast<size_t>(id)].cells += std::max(0.0, 1.0 - top_fill(s));
+      for (const int32_t dx : {-1, 1}) {
+        for (int32_t x = s.x + dx;; x += dx) {
+          const int32_t o = side_top(x, s.y1);
+          if (o < 0 || h.segs[static_cast<size_t>(o)].pocket >= 0) break;
+          HydroState::Segment& os = h.segs[static_cast<size_t>(o)];
+          os.pocket = id;
+          h.pockets[static_cast<size_t>(id)].cells += std::max(0.0, 1.0 - top_fill(os));
+        }
+      }
+    }
+    // Pass 4: a SEALED pocket over a top whose liquid opens, lower down and by pass 3's rule, into
+    // a pocket at a HIGHER pressure takes that pocket's gas: it enters the opening, rises to the
+    // space and fills it, so the space joins the vented pocket and counts in its volume. The join
+    // then moves the gas there for real, so the space holds it when the opening shuts again. The
+    // other way round (the sealed pocket the higher) gas cannot sink through the liquid: the
+    // pocket pushes its liquid down on its own pressure, and joins once the opening is bared.
+    // Pass 3 vents a FULL cap; without this the same tube read the vent while its cap was full and
+    // absolute zero once its column had fallen and left vacuum cells over the top (pass 1 floods
+    // those as a sealed pocket), so the big siphon's up leg (44, 9..16) fell and was shoved back
+    // up on alternate substeps, the crest overfull at 1151 kg, for ~9 s of the break (hydrotest,
+    // scenario 3, gas on, S3CREST). A barometer's vacuum stays: its foot is a top, not an opening.
+    // Lowest segment first, so the result does not depend on which top of a shared pocket is met.
+    h.pocket_alias.assign(h.pockets.size(), -1);
+    h.bubble_from.clear();
+    h.bubble_to.clear();
+    auto root_of = [&](int32_t id) {
+      // A pocket the walk flooded after the table was sized has no alias.
+      while (static_cast<size_t>(id) < h.pocket_alias.size() &&
+             h.pocket_alias[static_cast<size_t>(id)] >= 0)
+        id = h.pocket_alias[static_cast<size_t>(id)];
+      return id;
+    };
+    auto pocket_p = [&](int32_t id) {
+      const HydroState::Pocket& pk = h.pockets[static_cast<size_t>(id)];
+      return pk.cells > 0.0 ? pk.pa_sum / pk.cells : 0.0;
+    };
+    for (size_t si = 0; si < h.segs.size(); ++si) {
+      const HydroState::Segment& s = h.segs[si];
+      if (s.confined || s.pocket < 0) continue;
+      const int32_t vac = root_of(s.pocket);
+      int32_t id = vent_of(static_cast<int32_t>(si));
+      if (id < 0) continue;
+      id = root_of(id);
+      if (id == vac || !(pocket_p(vac) < pocket_p(id))) continue;
+      HydroState::Pocket& into = h.pockets[static_cast<size_t>(id)];
+      HydroState::Pocket& from = h.pockets[static_cast<size_t>(vac)];
+      into.cells += from.cells;
+      into.pa_sum += from.pa_sum;
+      from.cells = 0.0;
+      from.pa_sum = 0.0;
+      h.pocket_alias[static_cast<size_t>(vac)] = id;
+      h.bubble_from.push_back(vac);
+      h.bubble_to.push_back(id);
+    }
+    if (!h.bubble_from.empty()) {
+      for (int32_t& t : h.bubble_to) t = root_of(t);
+      for (HydroState::Segment& o : h.segs) {
+        if (o.pocket >= 0) o.pocket = root_of(o.pocket);
+      }
+    }
+    for (HydroState::Pocket& pk : h.pockets) {
+      pk.p_abs = pk.cells > 0.0 ? pk.pa_sum / pk.cells : 0.0;
+    }
+    for (HydroState::Segment& s : h.segs) {
+      if (s.pocket < 0) continue;
+      s.surf_pa = h.pockets[static_cast<size_t>(s.pocket)].p_abs -
+                  static_cast<double>(tun.hydro_reference_pa);
+    }
+    census[ext::kHydroCensusPockets] = static_cast<double>(h.pockets.size());
+    census[ext::kHydroCensusPocketCells] = static_cast<double>(pocket_gas_cells);
   }
 
   // ---- 2. pressure -------------------------------------------------------------------------
@@ -205,7 +540,8 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
       for (int32_t x = r.x0; x < r.x1; ++x) h.pressure[at(x, y)] = 0.0f;
     }
     for (const HydroState::Segment& s : h.segs) {
-      double acc = with_top ? s.top_pa : 0.0;  // surface pressure 0
+      // D1: surface pressure 0, unless H4 is on (a FREE top's gas, `surf_pa`; 0 otherwise).
+      double acc = s.surf_pa + (with_top ? s.top_pa : 0.0);
       for (int32_t y = s.y1; y >= s.y0; --y) {
         const size_t c = at(s.x, y);
         acc += g * static_cast<double>(cells[c].mass);
@@ -222,10 +558,25 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
   // nothing above a partial one (post-process clears it later in the substep), and costing the
   // partial cell as full because something empty sits on it froze a pool into alternating
   // columns. A full cell is 1 either way.
+  //
+  // H4: the gas over a FREE surface presses on the WHOLE face, the dry part above the water as
+  // well as the wetted part (where it rides on top of the liquid's own head). So the push is the
+  // liquid's head over the wetted height plus `surf_pa` over the full height:
+  //     I = (P_floor - p_s) * h - g * m * h / 2 + p_s
+  // and two partial cells under one pocket differ by rho g (f_a^2 - f_b^2) / 2 again, as with D1.
+  // Read over the wetted height only, p_s pushed `p_s * (h_a - h_b)` from the fuller cell to the
+  // emptier: 62 kPa x 0.5 m moved a full cell sideways every substep under the big siphon's
+  // sealed basin and froze it into alternating water and vacuum columns. With coupling off p_s
+  // is 0 and this is the expression above, bit for bit.
   auto face_push = [&](size_t c, double* height) {
     const double m = static_cast<double>(cells[c].mass);
     const double hh = std::min(m / rho_of(cells[c].element), 1.0);
     *height = hh;
+    const int32_t si = h.seg_of[c];
+    const double ps = si >= 0 ? h.segs[static_cast<size_t>(si)].surf_pa : 0.0;
+    if (ps != 0.0) {
+      return (static_cast<double>(h.pressure[c]) - ps) * hh - g * m * hh * 0.5 + ps;
+    }
     return static_cast<double>(h.pressure[c]) * hh - g * m * hh * 0.5;
   };
 
@@ -288,6 +639,10 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
   }
 
   // One transfer of `kg` of the same liquid from `src` to `dst`: the vanilla mover's arithmetic.
+  // The Layer C payload is either live for the whole pass or not at all: only an ext write from
+  // the game sets `maybe_nonzero`, and a move never does, so the check is made once (it walked
+  // the payload list on every transfer, 2.4% of a Cantaloupe frame; perf, kprof028).
+  const bool payload_on = w->PayloadActive();
   auto transfer = [&](size_t src, size_t dst, float kg, int32_t slot) {
     PhaseEntry& s = cells[src];
     PhaseEntry& d = cells[dst];
@@ -297,7 +652,7 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
     if (carry_germs && germ_idx != 0xFF && s.mass > 0.0f) {
       share = static_cast<int32_t>((kg / s.mass) * static_cast<float>(w->Disease()[src].count));
     }
-    if (s.mass > 0.0f) w->PayloadMove(src, dst, kg >= s.mass ? 1.0f : kg / s.mass);
+    if (payload_on && s.mass > 0.0f) w->PayloadMove(src, dst, kg >= s.mass ? 1.0f : kg / s.mass);
     AddMassAndUpdateTemperature(&d, kg, s.temperature);
     s.mass -= kg;
     if (s.mass < 0.0f) s.mass = 0.0f;
@@ -319,12 +674,15 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
     const size_t ns = h.segs.size();
     h.faces.clear();
     h.edges.clear();
-    for (int32_t x = r.x0; x + 1 < r.x1; ++x) {
-      for (int32_t y = r.y0; y < r.y1; ++y) {
-        const size_t a = at(x, y);
+    // Segment by segment (RW-PERF-1): h.segs is in column order, so this visits exactly the wet
+    // cells the full column walk visited, in its order, without reading every cell of the region.
+    for (const HydroState::Segment& sg : h.segs) {
+      if (sg.x + 1 >= r.x1) continue;
+      for (int32_t y = sg.y0; y <= sg.y1; ++y) {
+        const size_t a = at(sg.x, y);
         const size_t b = a + 1;
-        if (h.seg_of[a] < 0 || h.seg_of[b] < 0) continue;
-        if (cells[a].element != cells[b].element) continue;  // different liquids pass no mass
+        if (h.seg_of[b] < 0) continue;
+        if (cells[a].element != cells[b].element) continue;  // D6
         if ((props[a] | props[b]) & kLiquidImpermeable) continue;
         double ha = 0.0, hb = 0.0;
         const double d = face_push(a, &ha) - face_push(b, &hb);
@@ -400,9 +758,29 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
     auto storage = [&](int32_t i) { return h.segs[static_cast<size_t>(i)].confined ? 0.0 : inv_g; };
     // (A v)_i over the unknowns: storage plus the Laplacian, a fixed neighbour reading 0 (its
     // known pressure is on the right-hand side).
+    // PHASE H4: FREE segments under one gas pocket share its spring. A column gaining kg_j
+    // shrinks the pocket by kg_j / rho, so the pocket's pressure rises by c sum_j kg_j, with
+    // c = p / (rho V) Pa per kg (ideal gas, isothermal over a substep), and every surface under it
+    // feels that rise: x = M kg with M = g I + c u u^T over the group. The storage term is M^-1,
+    // by Sherman-Morrison  v / g - k sum_group(v),  k = c / (g (g + c n)): still symmetric
+    // positive definite, so CG and the maximum principle hold, and the spring is implicit, so a
+    // 1-cell pocket over a column cannot ring. With the coupling off no segment is in a group.
+    h.grp_of.assign(ns, -1);
+    auto group_sums = [&](const std::vector<double>& v, const std::vector<int32_t>& members) {
+      if (h.grp_k.empty()) return;
+      std::fill(h.grp_sum.begin(), h.grp_sum.end(), 0.0);
+      for (int32_t i : members) {
+        const int32_t gi = h.grp_of[static_cast<size_t>(i)];
+        if (gi >= 0) h.grp_sum[static_cast<size_t>(gi)] += v[static_cast<size_t>(i)];
+      }
+    };
     auto apply_a = [&](const std::vector<double>& v, int32_t i) {
       const size_t si = static_cast<size_t>(i);
       double s = storage(i) * v[si];
+      if (h.grp_of[si] >= 0) {
+        const size_t gi = static_cast<size_t>(h.grp_of[si]);
+        s -= h.grp_k[gi] * h.grp_sum[gi];
+      }
       for (int32_t k = h.adj_start[si]; k < h.adj_start[si + 1]; ++k) {
         const HydroState::Edge& e = h.edges[static_cast<size_t>(h.adj[static_cast<size_t>(k)])];
         const size_t j = static_cast<size_t>(other(e, i));
@@ -410,14 +788,17 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
       }
       return s;
     };
-    auto diag = [&](int32_t i) {
-      const size_t si = static_cast<size_t>(i);
-      double s = storage(i);
+    // The Jacobi diagonal, once per segment (RW-PERF-1: it was summed again on every CG
+    // iteration); storage and the edge weights do not change during the solve. Same order.
+    h.dg.resize(ns);
+    for (size_t si = 0; si < ns; ++si) {
+      double s = storage(static_cast<int32_t>(si));
       for (int32_t k = h.adj_start[si]; k < h.adj_start[si + 1]; ++k) {
         s += h.edges[static_cast<size_t>(h.adj[static_cast<size_t>(k)])].w;
       }
-      return s;
-    };
+      h.dg[si] = s;
+    }
+    auto diag = [&](int32_t i) { return h.dg[static_cast<size_t>(i)]; };
     double worst_residual = 0.0;
     double max_confined = 0.0;
     size_t bodies = 0, sealed = 0;
@@ -450,6 +831,44 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
         volume += static_cast<double>(s.y1 - s.y0 + 1);
       }
       if (body.size() == 1 && has_free) continue;  // a lone free column: nothing to level
+      // H4 gas springs: one group per pocket among this body's FREE segments.
+      h.grp_k.clear();
+      h.grp_pocket.clear();
+      h.grp_n.clear();
+      if (tun.hydro_gas_coupling != 0) {
+        for (int32_t i : body) {
+          const HydroState::Segment& s = h.segs[static_cast<size_t>(i)];
+          if (s.confined || s.pocket < 0) continue;
+          const HydroState::Pocket& pk = h.pockets[static_cast<size_t>(s.pocket)];
+          if (!(pk.p_abs > 0.0) || !(pk.cells > 0.0)) continue;  // a vacuum pocket is no spring
+          int32_t gi = -1;
+          for (size_t k = 0; k < h.grp_pocket.size(); ++k) {
+            if (h.grp_pocket[k] == s.pocket) gi = static_cast<int32_t>(k);
+          }
+          if (gi < 0) {
+            gi = static_cast<int32_t>(h.grp_pocket.size());
+            h.grp_pocket.push_back(s.pocket);
+            h.grp_n.push_back(0);
+            h.grp_k.push_back(0.0);
+          }
+          h.grp_of[static_cast<size_t>(i)] = gi;
+          ++h.grp_n[static_cast<size_t>(gi)];
+        }
+        for (size_t k = 0; k < h.grp_pocket.size(); ++k) {
+          const HydroState::Pocket& pk = h.pockets[static_cast<size_t>(h.grp_pocket[k])];
+          // rho of the body's liquid: every face in a body joins one element (D6).
+          const double rho = rho_of(cells[at(h.segs[static_cast<size_t>(body[0])].x,
+                                             h.segs[static_cast<size_t>(body[0])].y0)].element);
+          const double c =
+              pk.p_abs / (rho * pk.cells * static_cast<double>(tun.cell_volume_m3));
+          h.grp_k[k] = c / (g * (g + c * static_cast<double>(h.grp_n[k])));
+        }
+        h.grp_sum.assign(h.grp_k.size(), 0.0);
+        for (int32_t i : body) {
+          const int32_t gi = h.grp_of[static_cast<size_t>(i)];
+          if (gi >= 0) h.dg[static_cast<size_t>(i)] -= h.grp_k[static_cast<size_t>(gi)];
+        }
+      }
       // A SEALED body: no free surface to take volume. Each segment keeps a share of the
       // body's overfill in proportion to its volume, which makes the system consistent; the
       // edges even out the rest; and the shared overfill is compression (bulk modulus).
@@ -479,6 +898,7 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
       // fixed segment stays fixed).
       for (int round = 0; round < 4; ++round) {
         double rz = 0.0, rmax = 0.0;
+        group_sums(h.x, body);
         for (int32_t i : body) {
           const size_t si = static_cast<size_t>(i);
           if (h.fixed[si]) continue;
@@ -499,6 +919,7 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
         int32_t it = 0;
         while (rmax > tol && it < max_iters) {
           double pap = 0.0;
+          group_sums(h.pp, body);
           for (int32_t i : body) {
             const size_t si = static_cast<size_t>(i);
             if (h.fixed[si]) continue;
@@ -533,7 +954,14 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
         bool clamped = false;
         for (int32_t i : body) {
           const size_t si = static_cast<size_t>(i);
-          if (h.segs[si].confined && !h.fixed[si] && h.x[si] < floor_pa) {
+          // Only a segment that is NOT overfull can be in tension. An overfull confined segment
+          // (excess > 0: its cells hold more than rho * 1 m^3) is in compression; its solved top
+          // pressure reads below the floor only because the overpacked mass inflates its own
+          // face pushes, and pinning it there dropped its mass balance: on Cantaloupe a segment
+          // that had to pass +37.6 t took in 515 t, the next substep emptied it, and the columns
+          // flipped to vacuum every substep (~2000 liquid events/frame uncapped; RW-PERF-1).
+          if (h.segs[si].confined && !h.fixed[si] && h.segs[si].excess <= 0.0 &&
+              h.x[si] < floor_pa) {
             h.fixed[si] = 1;
             h.x[si] = floor_pa;
             census[ext::kHydroCensusSiphonBreaks] += 1.0;
@@ -584,8 +1012,16 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
     // inflow arrives, the column above it runs dry, and a full siphon reads as broken. So the
     // faces apply in N equal rounds, N set so no face moves more than a quarter cell per round:
     // every link is refilled each round before it can empty. N = 1 for any settled body.
+    // N IS PER BODY. Two bodies share no cell (a face joins two segments of one body), so one
+    // body's rounds cannot refill or drain another's links, and the quarter-cell rule is a rule on
+    // a body's own faces. It was one N for the region: on Cantaloupe one fast link (29 rounds on
+    // average) sliced every face of all ~289 bodies 29 ways, 381589 face-rounds a substep where
+    // the bodies' own N need 116162 (kprof029 HYDROSTAT; 3.5 bodies need more than 1 round).
     h.face_q.assign(h.faces.size(), 0.0);
+    std::vector<double> body_scale(bodies, 1.0);
     double worst_cells = 0.0;
+    std::vector<double>& body_worst = h.body_worst;
+    body_worst.assign(bodies, 0.0);
     size_t ei = 0;
     for (size_t fi = 0; fi < h.faces.size(); ++fi) {
       const HydroState::Face& f = h.faces[fi];
@@ -596,21 +1032,58 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
       double q = e.w > 0.0 ? total * (f.w / e.w) : 0.0;
       if (q == 0.0) continue;
       const uint16_t el = cells[q > 0.0 ? f.a : f.b].element;
+      // HydroFaceCap: one factor per BODY, not a clamp per face. Clamping each face on its own
+      // after the solve breaks every segment's balance (a segment whose outflow edge is clipped
+      // harder than its inflow edges gains what the solve said it loses: the x 22 column in the
+      // Cantaloupe pool, +21 t for a solved -7 t). Scaling the whole body keeps every net flux's
+      // sign and only slows the step toward the solved state.
       if (tun.hydro_face_cap != 0) {
         const double cap = static_cast<double>(table.At(el).viscosity);
-        q = std::max(-cap, std::min(cap, q));
+        double& sc = body_scale[static_cast<size_t>(h.body_of[static_cast<size_t>(f.sa)])];
+        if (std::fabs(q) > cap) sc = std::min(sc, cap / std::fabs(q));
       }
       h.face_q[fi] = q;
-      worst_cells = std::max(worst_cells, std::fabs(q) / static_cast<double>(table.At(el).maxMass));
     }
-    const int32_t rounds =
-        static_cast<int32_t>(std::min(64.0, std::max(1.0, std::ceil(worst_cells / 0.25))));
+    for (size_t fi = 0; fi < h.faces.size(); ++fi) {
+      double& q = h.face_q[fi];
+      if (q == 0.0) continue;
+      const HydroState::Face& f = h.faces[fi];
+      if (tun.hydro_face_cap != 0) q *= body_scale[static_cast<size_t>(h.body_of[static_cast<size_t>(f.sa)])];
+      const uint16_t el = cells[q > 0.0 ? f.a : f.b].element;
+      const double cells_moved = std::fabs(q) / static_cast<double>(table.At(el).maxMass);
+      worst_cells = std::max(worst_cells, cells_moved);
+      double& bw = body_worst[static_cast<size_t>(h.body_of[static_cast<size_t>(f.sa)])];
+      bw = std::max(bw, cells_moved);
+    }
+    auto rounds_for = [](double worst) {
+      return static_cast<int32_t>(std::min(64.0, std::max(1.0, std::ceil(worst / 0.25))));
+    };
+    const int32_t rounds = rounds_for(worst_cells);  // the most any body needs
     census[ext::kHydroCensusApplyRounds] = static_cast<double>(rounds);
+    // The faces with a move to make, in face order, each with its body's N. A round walks only
+    // the faces whose body still has rounds to go, so after the first only the few fast bodies'.
+    h.live_faces.clear();
+    h.live_rounds.clear();
+    for (size_t fi = 0; fi < h.faces.size(); ++fi) {
+      const int32_t nb = rounds_for(
+          body_worst[static_cast<size_t>(h.body_of[static_cast<size_t>(h.faces[fi].sa)])]);
+      if (h.face_q[fi] / static_cast<double>(nb) != 0.0) {
+        h.live_faces.push_back(static_cast<uint32_t>(fi));
+        h.live_rounds.push_back(nb);
+      }
+    }
     for (int32_t round = 0; round < rounds; ++round) {
-      for (size_t fi = 0; fi < h.faces.size(); ++fi) {
+      size_t keep = 0;
+      for (size_t li = 0; li < h.live_faces.size(); ++li) {
+        const uint32_t fi = h.live_faces[li];
+        const int32_t nb = h.live_rounds[li];
+        if (nb > round + 1) {  // this body applies again next round
+          h.live_faces[keep] = fi;
+          h.live_rounds[keep] = nb;
+          ++keep;
+        }
         const HydroState::Face& f = h.faces[fi];
-        const double q = h.face_q[fi] / static_cast<double>(rounds);
-        if (q == 0.0) continue;
+        const double q = h.face_q[fi] / static_cast<double>(nb);
         const size_t src = q > 0.0 ? f.a : f.b;
         const size_t dst = q > 0.0 ? f.b : f.a;
         if (cells[src].element != cells[dst].element) continue;
@@ -630,11 +1103,34 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
           transfer(k, dst, kg, slot);
           moved += static_cast<double>(kg);
         }
+        // A face at or near the TOP of its run (a pipe's leg feeding a crest: inflow at the
+        // bottom, outflow at the top) has nothing above it to slide down, and the run's own
+        // column step comes only after every round. So whatever the face cell and the cells
+        // above could not give is drawn from the cells BELOW it in the same run, nearest first:
+        // an incompressible column passes volume straight through, and the column step re-packs
+        // it. Drawn from above only, a 6-cell up leg passed ~1 t of a solved 1.25 t a substep,
+        // the crest gave the difference to the down leg, emptied in two substeps and the full
+        // showcase siphon read as broken (hydrotest TestBigSiphon, shelf 7 depth 5).
+        const int32_t bot_y = h.segs[static_cast<size_t>(h.seg_of[src])].y0;
+        for (int32_t y = static_cast<int32_t>(src / static_cast<size_t>(pw)) - 1;
+             y >= bot_y && want - moved >= static_cast<double>(tun.hydro_min_flow_kg); --y) {
+          const size_t k = at(sx, y);
+          if (cells[k].element != el) break;  // a run boundary: no other liquid is drawn
+          const float kg = static_cast<float>(
+              std::min(want - moved, static_cast<double>(cells[k].mass)));
+          if (!(kg >= tun.hydro_min_flow_kg)) continue;
+          transfer(k, dst, kg, slot);
+          moved += static_cast<double>(kg);
+        }
         if (moved > 0.0) {
           if (round == 0) census[ext::kHydroCensusFaceMoves] += 1.0;
           census[ext::kHydroCensusFluxKg] += moved;
         }
       }
+      // Only the faces kept above go round again. Without this a body whose N was done kept
+      // applying q / N up to the region's N, and moved that many times its solved flux.
+      h.live_faces.resize(keep);
+      h.live_rounds.resize(keep);
     }
   };
 
@@ -753,6 +1249,90 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
     }
   }
 
+  // ---- 4c (H4). the gas a vent lets in -------------------------------------------------------
+  // Pass 4 of 1b joined a sealed pocket to the higher-pressure pocket its liquid opens into; this
+  // moves that gas into the space for real. Each gas cell of the vented pocket gives what it holds
+  // over the joined pressure, its own element into the space's cells of the same element or into
+  // a vacuum cell (which takes that element), until each space cell stands at the joined
+  // pressure. The gas teleports, as the pocket's one pressure already does (1b). Mass, energy
+  // (`transfer` charges the pair) and germs move together. Without this the space stayed vacuum,
+  // so whenever the opening shut again (the big siphon's intake, re-sealed on alternate substeps
+  // by the water its own falling leg pushed out) it read absolute zero, sucked the legs back up
+  // and the crest flickered for the rest of the take (hydrotest, scenario 3, gas on). A cell the
+  // mixture layer owns, or that holds mixture data, is neither a giver nor a taker.
+  if (tun.hydro_gas_coupling != 0 && !h.bubble_from.empty()) {
+    const double vol = static_cast<double>(tun.cell_volume_m3);
+    const double gas_r = static_cast<double>(tun.gas_constant_r);
+    // The mass of element `el` at temperature `t` that stands at `pa` in one cell.
+    auto kg_at = [&](double pa, uint16_t el, float t) -> double {
+      const double molar = static_cast<double>(table.MolecularMassOf(el));
+      if (!(molar > 0.0) || !(t > 0.0f)) return 0.0;
+      return pa * vol / (gas_r * static_cast<double>(t)) * molar /
+             static_cast<double>(gas::kGramsPerKilogram);
+    };
+    auto free_gas = [&](size_t c) {
+      return table.Phase(cells[c].element) <= kStateGas && !(props[c] & kGasImpermeable) &&
+             w->GasOccupiedMask(c) == 0 && !gas::IsMixtureOwnedCell(*w, rooms, c);
+    };
+    // Bucket the flooded cells by pocket once (a stable counting sort: each bucket keeps the
+    // touched order), so a join walks its two pockets' cells only. Filtering the whole touched
+    // list by `pocket_of` per join visits the same cells in the same order, but cost joins x
+    // cells x cells: on Cantaloupe, where a flood covers the colony's air, 2.8 of the kernel's
+    // 15 ms a frame (perf, kprof028). `pocket_of` does not change in this step.
+    const size_t npk = h.pockets.size();
+    h.pocket_cell_start.assign(npk + 1, 0);
+    for (size_t c : h.pocket_cells_touched) {
+      ++h.pocket_cell_start[static_cast<size_t>(h.pocket_of[c]) + 1];
+    }
+    for (size_t i = 0; i < npk; ++i) h.pocket_cell_start[i + 1] += h.pocket_cell_start[i];
+    h.pocket_cells.resize(h.pocket_cells_touched.size());
+    {
+      std::vector<int32_t>& cur = h.pocket_wait;  // done with: reused as a cursor here
+      cur.assign(h.pocket_cell_start.begin(), h.pocket_cell_start.end() - 1);
+      for (size_t c : h.pocket_cells_touched) {
+        h.pocket_cells[static_cast<size_t>(cur[static_cast<size_t>(h.pocket_of[c])]++)] = c;
+      }
+    }
+    for (size_t bi = 0; bi < h.bubble_from.size(); ++bi) {
+      const int32_t from = h.bubble_from[bi], into = h.bubble_to[bi];
+      const double pa = h.pockets[static_cast<size_t>(into)].p_abs;
+      if (!(pa > 0.0)) continue;
+      const size_t* into_cells = h.pocket_cells.data() + h.pocket_cell_start[static_cast<size_t>(into)];
+      const size_t into_n = static_cast<size_t>(h.pocket_cell_start[static_cast<size_t>(into) + 1] -
+                                                h.pocket_cell_start[static_cast<size_t>(into)]);
+      const size_t* from_cells = h.pocket_cells.data() + h.pocket_cell_start[static_cast<size_t>(from)];
+      const size_t from_n = static_cast<size_t>(h.pocket_cell_start[static_cast<size_t>(from) + 1] -
+                                                h.pocket_cell_start[static_cast<size_t>(from)]);
+      for (size_t ci = 0; ci < into_n; ++ci) {
+        const size_t c = into_cells[ci];
+        if (!free_gas(c) || table.IsVacuum(cells[c].element)) continue;
+        if (!(cells[c].mass > 0.0f)) continue;
+        double give = static_cast<double>(cells[c].mass) -
+                      kg_at(pa, cells[c].element, cells[c].temperature);
+        for (size_t ti = 0; ti < from_n; ++ti) {
+          const size_t t = from_cells[ti];
+          if (!(give >= static_cast<double>(min_kg))) break;
+          if (!free_gas(t)) continue;
+          const bool vac = table.IsVacuum(cells[t].element) || !(cells[t].mass > 0.0f);
+          if (!vac && cells[t].element != cells[c].element) continue;
+          const float t_k = vac ? cells[c].temperature : cells[t].temperature;
+          const double need = kg_at(pa, cells[c].element, t_k) -
+                              (vac ? 0.0 : static_cast<double>(cells[t].mass));
+          if (!(need >= static_cast<double>(min_kg))) continue;
+          const double kg = std::min(give, need);
+          if (vac) {
+            cells[t].element = cells[c].element;
+            cells[t].mass = 0.0f;
+            cells[t].temperature = cells[c].temperature;
+            w->TouchSubstance(t);
+          }
+          transfer(c, t, static_cast<float>(kg), 3);
+          give -= kg;
+        }
+      }
+    }
+  }
+
   // ---- 5. publish --------------------------------------------------------------------------
   const double pmax = compute_pressure(true);
   double held = 0.0;
@@ -770,12 +1350,16 @@ inline void StepHydrostatic(World* w, const ElementTable& table, size_t ri,
       h.surface[c] = level;
       h.confined[c] = s.confined ? 1 : 0;
       h.top_pa[c] = static_cast<float>(s.top_pa);
+      if (!h.surf_pa.empty()) h.surf_pa[c] = static_cast<float>(s.surf_pa);
     }
   }
   census[ext::kHydroCensusSegments] = static_cast<double>(h.segs.size());
   census[ext::kHydroCensusConfined] = static_cast<double>(confined);
   census[ext::kHydroCensusOverfillHeldKg] = held;
   census[ext::kHydroCensusMaxPressurePa] = pmax;
+  // H4: unlabel this pass's pockets (only the cells it touched), so the next pass starts clean.
+  for (size_t c : h.pocket_cells_touched) h.pocket_of[c] = -1;
+  h.pocket_cells_touched.clear();
 }
 
 }  // namespace oni_sim

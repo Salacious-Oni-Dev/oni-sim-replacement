@@ -63,6 +63,7 @@
 
 #include "buildings.h"
 #include "gas_mixture.h"
+#include "gas_rooms.h"
 #include "world.h"
 
 namespace oni_sim {
@@ -89,9 +90,14 @@ inline float BoundaryTargetMass(const ElementTable& table, int32_t element, floa
 // One region's worth of all three terms. Runs at the TOP of the substep, before `StepConduction`: the
 // planet's state is a boundary condition established for the substep, and the sim's own physics
 // then acts on it within that same substep rather than a substep later.
+//
+// `rooms` is the live room graph, or nullptr when none is in sync with the world (every vanilla
+// world and the offline suite, where the kernel is byte-identical to before it took this). With
+// it, a cell in a PROMOTED room takes term 2 through the mixture (see the branch below).
 inline void StepWorldEnvironment(World* w, const ElementTable& table, size_t ri, float dt,
                                  const std::vector<uint8_t>* sky,
-                                 const std::vector<uint8_t>* beam = nullptr) {
+                                 const std::vector<uint8_t>* beam = nullptr,
+                                 gas::RoomGraph* rooms = nullptr) {
   const int32_t world = w->WorldIndexOfRegion(ri);
   const World::Environment& env = w->EnvironmentOfWorld(world);
   const Tunables tun = g_tunables;  // tunables.h, THE ONE RULE
@@ -106,8 +112,7 @@ inline void StepWorldEnvironment(World* w, const ElementTable& table, size_t ri,
   // existed before Mod 3.
   const float cell_sink = w->SinkTemperatureForWorld(world);
   const bool wants_cell_radiation = env.solar_absorptivity > 0.0f && cell_sink > 0.0f;
-  const bool wants_boundary = env.boundary_rate > 0.0f && env.surface_pressure_kpa > 0.0f &&
-                              env.boundary_element >= 0;
+  const bool wants_boundary = gas::AtmosphereBoundaryLive(env);
   if (!wants_solar && !wants_cell_radiation && !wants_boundary) return;
   if (sky == nullptr || sky->empty()) return;
   // The direct beam replaces the sky view for solar heating only, and only on a world the sim
@@ -181,7 +186,8 @@ inline void StepWorldEnvironment(World* w, const ElementTable& table, size_t ri,
       // surface tile is lit and its interior is not. That is the whole day/night mechanism.
       if ((wants_solar || wants_cell_radiation) && c.mass > 0.0f) {
         const float shc = table.At(c.element).specificHeatCapacity;
-        const double hc = static_cast<double>(c.mass) * static_cast<double>(shc);
+        const double hc = static_cast<double>(c.mass) * static_cast<double>(shc) +
+                          gas::GasHeatCapacity(*w, table, static_cast<size_t>(y) * pw + x);
         if (shc > 0.0f && hc > 0.0) {
           if (wants_solar) {
             const double kj = solar_kw_per_cell * sun_lit * static_cast<double>(dt);
@@ -248,7 +254,8 @@ inline void StepWorldEnvironment(World* w, const ElementTable& table, size_t ri,
       if (c.mass > 0.0f && table.IsSolid(c.element)) continue;
       // A liquid is not this boundary's business either: pushing gas into a cell of water is
       // not a boundary condition, it is a bug with a ledger entry.
-      if (c.mass > 0.0f && table.Phase(c.element) == kStateLiquid) continue;
+      if (c.mass > 0.0f && table.Phase(c.element) == kStateLiquid &&
+          !(rooms != nullptr && gas::IsRoomOwned(*rooms, rooms->room_of[&c - w->Phases().data()]))) continue;
 
       // Clamped at use as well as when `kSetWorldEnvironment` stores it: `MaxWorldBoundaryRate`
       // is a live ceiling, and a rate stored under a higher one must not outlive a lowered one.
@@ -256,6 +263,89 @@ inline void StepWorldEnvironment(World* w, const ElementTable& table, size_t ri,
       const double rate =
           static_cast<double>(std::min(env.boundary_rate, tun.max_world_boundary_rate)) * lit;
       if (!(rate > 0.0)) continue;
+
+      // ---- 2b. the same boundary, on a cell the MIXTURE owns ---------------------------------
+      //
+      // A promoted cell reads Vacuum at zero mass in the vanilla grid (gas_rooms.h,
+      // `AbsorbVanillaGasCell`), so the vanilla branch below would take it for EMPTY on every
+      // substep and write `rate * target` of the planet's gas into it; the absorb sweep would then
+      // move that into the mixture before the next mixing tick and the cell would read empty
+      // again, so the promoted sky would gain gas without bound. So a promoted cell is answered
+      // here, from the mixture's own mass, and never reaches the vanilla branch.
+      //
+      // The same three rules as the vanilla branch, read over the mixture:
+      //   * a room the planet's air cannot reach is not the boundary's business, whatever the
+      //     sky byte says -- glass passes the beam (textures.h), and a sealed greenhouse under a
+      //     window is still sealed. `open_to_top` is the topological answer (gas_rooms.h);
+      //   * a cell holding only the planet's gas, or nothing, is driven toward the planet's
+      //     mass and temperature by `rate` of the gap, in the planet's own slot;
+      //   * a cell holding any other gas keeps its mass and takes the planet's temperature by
+      //     contact -- the colony's matter is not deleted into a boundary.
+      // Energy and mass are charged to the same two buckets from the same before/after
+      // difference, over the vanilla entry plus every slot, since they share one temperature.
+      const size_t p = static_cast<size_t>(y) * static_cast<size_t>(pw) + static_cast<size_t>(x);
+      if (rooms != nullptr && p < rooms->room_of.size() &&
+          gas::IsRoomOwned(*rooms, rooms->room_of[p])) {
+        const int32_t room = rooms->room_of[p];
+        if (static_cast<size_t>(room) >= rooms->open_to_top.size() ||
+            rooms->open_to_top[static_cast<size_t>(room)] == 0) {
+          continue;
+        }
+        const float gas_volume = gas::GasVolume(*w, table, p, tun);
+        if (!(gas_volume > 0.0f)) continue;
+        const uint8_t mask_before = w->GasOccupiedMask(p);
+        double total_before = c.mass > 0.0f ? static_cast<double>(c.mass) : 0.0;
+        double own_before = (c.mass > 0.0f && c.element == bel) ? static_cast<double>(c.mass) : 0.0;
+        double hc_before = c.mass > 0.0f ? static_cast<double>(c.mass) *
+                                               static_cast<double>(table.At(c.element).specificHeatCapacity)
+                                         : 0.0;
+        for (int s = 0; s < gas::kMaxSpeciesPerCell; ++s) {
+          if (!(mask_before & (1u << s))) continue;
+          const double m = static_cast<double>(w->GasMass(p, s));
+          const uint16_t sp = w->GasSpecies(p, s);
+          total_before += m;
+          if (sp == bel) own_before += m;
+          hc_before += m * static_cast<double>(table.At(sp).specificHeatCapacity);
+        }
+        const double t_before = static_cast<double>(c.temperature);
+        const double mix_energy_before = hc_before * t_before;
+
+        if (total_before - own_before - (table.Phase(c.element) == kStateLiquid ? c.mass : 0.0f) > 0.0) {
+          // Somebody else's gas is here: contact only.
+          c.temperature = static_cast<float>(t_before + rate * (static_cast<double>(boundary_t) - t_before));
+        } else {
+          const double delta = rate * (static_cast<double>(target_mass) * gas_volume / tun.cell_volume_m3 - own_before);
+          if (delta > 0.0) {
+            gas::InjectSpecies(*w, p, bel, static_cast<float>(delta));
+          } else if (delta < 0.0) {
+            gas::RemoveSpecies(*w, p, bel, static_cast<float>(-delta));
+            w->MutableGasDirty(p) = 1;
+          }
+          // An empty cell has no temperature worth blending, as in the vanilla branch.
+          c.temperature = total_before > 0.0
+                              ? static_cast<float>(t_before + rate * (static_cast<double>(boundary_t) - t_before))
+                              : boundary_t;
+          if (delta != 0.0 && w->GasSleeping(p)) {
+            w->MutableGasSleeping(p) = 0;
+            gas::RoomOnCellWoke(*rooms, p);
+          }
+        }
+
+        const uint8_t mask_after = w->GasOccupiedMask(p);
+        double total_after = c.mass > 0.0f ? static_cast<double>(c.mass) : 0.0;
+        double hc_after = c.mass > 0.0f ? static_cast<double>(c.mass) *
+                                              static_cast<double>(table.At(c.element).specificHeatCapacity)
+                                        : 0.0;
+        for (int s = 0; s < gas::kMaxSpeciesPerCell; ++s) {
+          if (!(mask_after & (1u << s))) continue;
+          const double m = static_cast<double>(w->GasMass(p, s));
+          total_after += m;
+          hc_after += m * static_cast<double>(table.At(w->GasSpecies(p, s)).specificHeatCapacity);
+        }
+        mass_charge += total_after - total_before;
+        boundary_energy_charge += hc_after * static_cast<double>(c.temperature) - mix_energy_before;
+        continue;
+      }
 
       const double mass_before = static_cast<double>(c.mass);
       const float shc_before = c.mass > 0.0f ? table.At(c.element).specificHeatCapacity : 0.0f;

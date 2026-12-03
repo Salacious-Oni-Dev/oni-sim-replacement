@@ -16,6 +16,7 @@
 
 #include "../../abi/sim_abi_ext.h"
 #include "simhost.h"
+#include "klei_path.h"
 
 using namespace simhost;
 
@@ -992,7 +993,7 @@ void ScenarioThermalBonus(const Tables& t, int ticks) {
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
 
-  const char* dll = "SimDLL_orig.dll";
+  const char* dll = KleiSimDllPath();
   const char* corpus = nullptr;
   const char* scenario = "all";
   int ticks = 200;

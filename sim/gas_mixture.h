@@ -157,11 +157,60 @@ inline float MolesFromSpeciesList(const ElementTable& table, const uint16_t* spe
   return moles;
 }
 
+// Liquid occupies its ONI full-cell volume; gas owns only the remaining headspace.
+inline float LiquidDensity(const ElementTable& table, uint16_t element,
+                           const Tunables& tun = g_tunables) {
+  float rho = table.LiquidDensityOf(element);
+  if (rho == 0.0f) {
+    float registered = 0.0f;
+    if (table.Attributes().ReadF32(table.LiquidDensityAttribute(), table.At(element).id, &registered))
+      return 0.0f;  // present but invalid: never replace a bad density with an invented one
+    rho = table.At(element).maxMass / tun.cell_volume_m3;
+  }
+  return std::isfinite(rho) && rho > 0.0f ? rho : 0.0f;
+}
+inline float GasVolumeForLiquid(const ElementTable& table, uint16_t element, float mass,
+                                const Tunables& tun = g_tunables) {
+  if (!(tun.cell_volume_m3 > 0.0f) || !std::isfinite(mass)) return 0.0f;
+  if (table.Phase(element) == kStateSolid) return 0.0f;
+  if (table.Phase(element) != kStateLiquid || mass <= 0.0f) return tun.cell_volume_m3;
+  const float rho = LiquidDensity(table, element, tun);
+  if (!(rho > 0.0f)) return 0.0f;
+  const double volume = static_cast<double>(tun.cell_volume_m3) - static_cast<double>(mass) / rho;
+  return volume >= 1e-6 * tun.cell_volume_m3 ? static_cast<float>(volume) : 0.0f;
+}
+inline float GasVolume(const World& w, const ElementTable& table, size_t cell,
+                       const Tunables& tun = g_tunables) {
+  return GasVolumeForLiquid(table, w.Phase(cell).element, w.Phase(cell).mass, tun);
+}
+inline double GasHeatCapacity(const World& w, const ElementTable& table, size_t cell) {
+  double hc = 0.0;
+  for (int s = 0; s < kMaxSpeciesPerCell; ++s)
+    if (w.GasOccupiedMask(cell) & (1u << s))
+      hc += static_cast<double>(w.GasMass(cell, s)) *
+            table.At(w.GasSpecies(cell, s)).specificHeatCapacity;
+  return hc;
+}
+// Restore the resident gas's energy after a vanilla liquid write changed the shared T.
+inline void SettleResidentGas(World& w, const ElementTable& table, size_t cell,
+                               double gas_hc, float old_temperature) {
+  if (!(gas_hc > 0.0)) return;
+  const double grid_before = GridCellEnergy(w, table, cell);
+  const PhaseEntry& p = w.Phase(cell);
+  const double liquid_hc = p.mass > 0.0f ?
+      static_cast<double>(p.mass) * table.At(p.element).specificHeatCapacity : 0.0;
+  w.Phase(cell).temperature = static_cast<float>(
+      (liquid_hc * p.temperature + gas_hc * old_temperature) / (liquid_hc + gas_hc));
+  w.NoteEmittedEnergy(GridCellEnergy(w, table, cell) - grid_before);
+  w.MutableGasDirty(cell) = 1;
+  w.MarkProjectDirty(cell);
+}
+
 inline float CellPressure(const World& w, const ElementTable& table, size_t cell,
                           const Tunables& tun = g_tunables) {
   const float n = CellMoles(w, table, cell);
   const float t = w.Phase(cell).temperature;
-  return PressureFromMoles(n, t, tun.cell_volume_m3, tun.gas_constant_r);
+  return PressureFromMoles(n, t, GasVolume(w, table, cell, tun), tun.gas_constant_r);
 }
 
 // Generalizes MixPair's own per-species equalization step (below) to two independent
@@ -274,6 +323,9 @@ inline float AdiabaticFillTemperature(float gammaMix, float massA, float tempA, 
 // exact solve every tick, as Stationeers' gas mixing does.
 inline void MixPair(World& w, const ElementTable& table, size_t a, size_t b, float rate,
                     const Tunables& tun = g_tunables) {
+  const float va = GasVolume(w, table, a, tun), vb = GasVolume(w, table, b, tun);
+  if (!(va > 0.0f) || !(vb > 0.0f)) return;
+  if ((w.Properties()[a] | w.Properties()[b]) & kGasImpermeable) return;
   // Union of species present in either cell, collected once so a species crossing over to
   // a previously-absent side mid-loop can't perturb the walk.
   uint16_t species_union[kMaxSpeciesPerCell * 2];
@@ -337,9 +389,9 @@ inline void MixPair(World& w, const ElementTable& table, size_t a, size_t b, flo
     const float mass_a = sa >= 0 ? w.GasMass(a, sa) : 0.0f;
     const float mass_b = sb >= 0 ? w.GasMass(b, sb) : 0.0f;
     const float pa =
-        (mass_a * kGramsPerKilogram / molar) * tun.gas_constant_r * ta / tun.cell_volume_m3;
+        (mass_a * kGramsPerKilogram / molar) * tun.gas_constant_r * ta / va;
     const float pb =
-        (mass_b * kGramsPerKilogram / molar) * tun.gas_constant_r * tb / tun.cell_volume_m3;
+        (mass_b * kGramsPerKilogram / molar) * tun.gas_constant_r * tb / vb;
     const float dp = pa - pb;
     if (dp == 0.0f) continue;
 
@@ -354,7 +406,7 @@ inline void MixPair(World& w, const ElementTable& table, size_t a, size_t b, flo
     // mass delta via this species' own molar mass (g/mol -> kg needs /kGramsPerKilogram, same
     // fix as EqualizeSingleSpecies above). Halved because the transfer moves both sides toward
     // the midpoint, not one side all the way to the other's current value.
-    const float dn = std::fabs(dp) * tun.cell_volume_m3 / (tun.gas_constant_r * avg_t);
+    const float dn = std::fabs(dp) * 2.0f / (tun.gas_constant_r * (ta / va + tb / vb));
     float dmass = dn * molar / kGramsPerKilogram * rate * tun.gas_equalize_damping;
     dmass = std::min(dmass, src_mass);
     // Below this, treat the pair as equilibrated rather than paying a write (and marking
@@ -368,13 +420,8 @@ inline void MixPair(World& w, const ElementTable& table, size_t a, size_t b, flo
     // yet — see gastest.cpp's RunPerfBenchmark for the measurement. 1e-6 kg is a first
     // guess, not tuned against a real gameplay mass scale. The tunable `MinTransferMass`.
     if (dmass <= tun.min_transfer_mass) continue;
-    // Never INTO a cell holding liquid (or anything condensed). The mixture shares
-    // `PhaseEntry.temperature`, so a pond cell given slots would share its temperature with
-    // the gas, and every liquid kernel refuses a cell carrying slots (`IsMixtureOwnedCell`):
-    // without this line a promoted room's pond would stop flowing cell by cell as the mixture
-    // reached it. Giving is still allowed, which drains any slots such a
-    // cell already holds.
-    if (table.Phase(w.Phase(dst).element) >= kStateLiquid) continue;
+    // Both endpoints must have physical headspace; films retain their resident gas.
+    if (!(GasVolume(w, table, dst, tun) > 0.0f)) continue;
 
     const int dst_slot = FindOrClaimSlot(w, dst, sp);
     if (dst_slot < 0) continue;  // destination's 8 slots are full of other species

@@ -3,6 +3,22 @@
 Notable changes to this repository, newest first. All SDK repositories share one version
 number per release; see [Compatibility](https://github.com/Salacious-Oni-Dev/oni-sdk-docs/blob/main/guides/compatibility.md).
 
+## 0.1.0-beta.1
+
+Targets U60, build 764025, Spaced Out. Simulation library version: 0.3.
+
+- Chemistry: mods can register reactions and dissolved solute lanes, and run reactions on
+  masses they hold through `SIM_ChemApply`. Solutes travel with liquid and are saved with it.
+- Lockstep support: deterministic frame cadence, `SIM_ExtStateDigest` and a vanilla lock let
+  callers compare simulation state and refuse extension writes while the lock is held.
+- Real Water: connected liquid columns respond to depth and gas pressure, including U-tubes,
+  siphons and liquid airlocks. New tunables also support reversed gravity, heat conduction and
+  phase transitions for Backwards Physics.
+- Planetary atmosphere boundaries now account for gas-mixture rooms, including whether the
+  room is open to the sky. Conduit energy accounting includes changes to stored contents.
+- New driver suites cover chemistry and lockstep behavior. Hydrostatic tests add gas-pressure
+  coupling, barometers, manometers and liquid airlocks; `marsdepth` probes ground temperatures.
+
 ## 0.1.0-alpha.2 (2026-10-12)
 
 Oxygen Not Included: now with actual reasons for the oxygen to be not included.

@@ -162,9 +162,13 @@ enum OniExtMessageId {
   ONI_MSG_SET_GAS_PAYLOAD_SETTLE        = 0x4F4E4959, /* "ONIY" */
   ONI_MSG_MODIFY_MIXTURE_CELL_ENERGY    = 0x4F4E495A, /* "ONIZ" */
   ONI_MSG_PROMOTE_ROOM_ABSORB           = 0x4F4E495B, /* "ONI[" promote + move the room's gas in */
+  ONI_MSG_SET_DETERMINISTIC_CADENCE     = 0x4F4E495C, /* "ONI\" lockstep cadence; immediate */
+  ONI_MSG_SET_VANILLA_LOCK              = 0x4F4E495D, /* "ONI]" multiplayer vanilla lock; immediate; returns a result */
+  ONI_MSG_SET_CHEM_REACTION             = 0x4F4E495E, /* "ONI^" immediate; returns a ChemResult */
+  ONI_MSG_SET_SOLUTE_LANE               = 0x4F4E495F, /* "ONI_" immediate; returns a ChemResult */
 
   ONI_MSG_FIRST = ONI_MSG_SET_CELL_THERMAL_MASS_BONUS,
-  ONI_MSG_LAST  = ONI_MSG_PROMOTE_ROOM_ABSORB
+  ONI_MSG_LAST  = ONI_MSG_SET_SOLUTE_LANE
 };
 
 /* Ids inside ONI_MSG_FIRST..ONI_MSG_LAST that this DLL does not define, because another line of
@@ -268,7 +272,8 @@ enum OniExtRefusalReason {
   ONI_EXT_REFUSAL_WORLD_LOADED    = 6, /* a row that may change only while no world is
                                         * allocated (ONI_TUNABLE_FLAG_NO_WORLD) */
   ONI_EXT_REFUSAL_RESERVED_BITS   = 7, /* `reserved` not 0, or a 32-bit row's high 32 bits set */
-  ONI_EXT_REFUSAL_CROSS_FIELD     = 8  /* in range alone, but breaks a rule between two rows */
+  ONI_EXT_REFUSAL_CROSS_FIELD     = 8, /* in range alone, but breaks a rule between two rows */
+  ONI_EXT_REFUSAL_VANILLA_LOCK    = 9  /* a custom write while ONI_MSG_SET_VANILLA_LOCK holds (0.67) */
 };
 
 /* How often a published phase runs, relative to one sim frame. */
@@ -366,6 +371,14 @@ enum OniExtMessageClass {
 #define ONI_ATTR_AUTOIGNITION_K      "sim.autoignition_k"
 #define ONI_ATTR_AUTOIGNITION_MIN_KG "sim.autoignition_min_kg"
 #define ONI_ATTR_OXIDISER            "sim.oxidiser"
+/* Chemistry, f32, unseeded: the standard enthalpy of formation, J per kg of the
+ * element in its phase (unset is NOT zero: SIM_ChemApply refuses a row with an unset species);
+ * and acid/base, arity 2 (H+ eq/kg, negative for OH-; strength class 1 strong, 0 weak). */
+#define ONI_ATTR_CHEM_FORMATION_ENTHALPY "chem.formation_enthalpy"
+#define ONI_ATTR_CHEM_ACID_BASE      "chem.acid_base"
+#define ONI_CHEM_ACID_BASE_ARITY     2
+/* Chemistry solutes, f32, unseeded: nonzero on a LIQUID solutes dissolve in. */
+#define ONI_ATTR_CHEM_SOLVENT        "chem.solvent"
 #define ONI_STREAM_MESSAGE_REFUSED   "sim.message_refused"
 /* Layer C: gas dissolved in a cell's liquid, kg, f32 arity ONI_DISSOLVED_GAS_LANES, carried by
  * liquid mass. Lane-to-gas assignment is the managed side's content data. */
@@ -384,6 +397,11 @@ enum OniExtMessageClass {
  * deposit lane k. Arity is fixed. */
 #define ONI_PROP_PARTICULATE         "sim.particulate"
 #define ONI_PROP_DEPOSIT             "sim.deposit"
+/* Chemistry: solute dissolved in a solvent liquid, kg, f32 arity ONI_SOLUTE_LANES, carried by
+ * liquid mass (ONI_TRANSPORT_FOLLOWS_LIQUID_MASS). Lane i is bound to a species by
+ * ONI_MSG_SET_SOLUTE_LANE after every load. Arity is fixed. */
+#define ONI_PROP_SOLUTE_MASS         "chem.solute_mass"
+#define ONI_SOLUTE_LANES             8
 #define ONI_PARTICULATE_LANES        4
 #define ONI_PARTICULATE_SOOT         0
 #define ONI_PARTICULATE_ASH          1
@@ -466,6 +484,121 @@ typedef struct OniPromoteRoomAbsorbMessage {
   int32_t cellIdx;
 } OniPromoteRoomAbsorbMessage;
 ONI_SIM_STATIC_ASSERT(sizeof(OniPromoteRoomAbsorbMessage) == 4, "ONI[ layout drift");
+
+/* ONI\. CHECKPOINT class, IMMEDIATE: the lockstep frame cadence. With `enabled`
+ * 1, a PrepareGameData after a dt <= 0 NewGameFrame runs no frame and republishes the grid with
+ * every event list empty and numFramesProcessed 0 (ext event streams publish no records and keep
+ * theirs for the next real frame), and one after a dt > 0 frame runs that frame to completion
+ * (on the sim worker, waited for) and returns it. Send it after a Start, Load or AllocateCells and before the first
+ * PrepareGameData; a switch-on with a pipelined frame in flight is refused. `reserved` must be 0.
+ * See kSetDeterministicCadence in
+ * sim_abi_ext.h. */
+typedef struct OniSetDeterministicCadenceMessage {
+  int32_t enabled;
+  int32_t reserved;
+} OniSetDeterministicCadenceMessage;
+ONI_SIM_STATIC_ASSERT(sizeof(OniSetDeterministicCadenceMessage) == 8, "ONI\\ layout drift");
+
+/* ONI]. CHECKPOINT class, IMMEDIATE, returns int32_t* (0 applied, else an
+ * ONI_EXT_REFUSAL_*): multiplayer's vanilla lock. `enabled` 1 saves the tunable table and installs
+ * the vanilla profile (stock rows, custom passes off, FlowKeepInflow 0), refuses every ext message
+ * but ONI< / ONI\ / ONI] with ONI_EXT_REFUSAL_VANILLA_LOCK, refuses the five write exports, and
+ * rejects a Load whose blob carries custom state. `enabled` 0 restores the saved table. Process
+ * state: survives Shutdown, Initialize and Load. `reserved` must be 0. See kSetVanillaLock in
+ * sim_abi_ext.h. */
+typedef struct OniSetVanillaLockMessage {
+  int32_t enabled;
+  int32_t reserved;
+} OniSetVanillaLockMessage;
+ONI_SIM_STATIC_ASSERT(sizeof(OniSetVanillaLockMessage) == 8, "ONI] layout drift");
+/* "ONI^" (chemistry). One row of the reaction table: reactants then products, as
+ * kg per kg of extent, mass-balanced to ONI_CHEM_BALANCE_TOLERANCE or refused. The heat is not in
+ * the row: SIM_ChemApply takes it from the species' ONI_ATTR_CHEM_FORMATION_ENTHALPY (Hess).
+ * IMMEDIATE; returns a pointer to an int32 OniChemResult. `clear` non-zero removes the row. A
+ * second push of an id replaces its row. Not saved: re-push every load. */
+#define ONI_CHEM_MAX_TERMS           8
+#define ONI_CHEM_MAX_REACTIONS       256
+#define ONI_CHEM_BALANCE_TOLERANCE   1e-6
+typedef struct OniChemReactionTerm {
+  int32_t idHash;     /* SimHashes */
+  float   kgPerExtent; /* > 0 */
+} OniChemReactionTerm;
+ONI_SIM_STATIC_ASSERT(sizeof(OniChemReactionTerm) == 8, "ONI^ term layout drift");
+typedef struct OniSetChemReactionMessage {
+  int32_t reactionId;
+  int32_t clear;
+  int32_t reactantCount;              /* terms[0 .. reactantCount) */
+  int32_t productCount;               /* terms[reactantCount .. reactantCount + productCount) */
+  OniChemReactionTerm terms[ONI_CHEM_MAX_TERMS];
+} OniSetChemReactionMessage;
+ONI_SIM_STATIC_ASSERT(sizeof(OniSetChemReactionMessage) == 80, "ONI^ layout drift");
+
+/* An OPTIONAL 8-byte tail sent right after the 80 bytes above. 80 bytes alone is
+ * ONI_CHEM_DIRECT. IN_SOLUTION runs inside one solvent cell, to completion of
+ * the limiting reactant; INTERFACE runs across a face (reactant 0 = cell A's liquid or gas
+ * element, the rest lanes or solvent of the solvent cell B, every product into B) at
+ * rateKgPerSecond of extent per shared face. */
+typedef enum OniChemReactionKind {
+  ONI_CHEM_DIRECT      = 0,
+  ONI_CHEM_IN_SOLUTION = 1,
+  ONI_CHEM_INTERFACE   = 2
+} OniChemReactionKind;
+typedef struct OniSetChemReactionKindTail {
+  int32_t kind;            /* OniChemReactionKind */
+  float   rateKgPerSecond; /* INTERFACE: kg of extent / s / shared face, > 0 */
+} OniSetChemReactionKindTail;
+ONI_SIM_STATIC_ASSERT(sizeof(OniSetChemReactionKindTail) == 8, "ONI\\ tail layout drift");
+
+/* ONI_MSG_SET_SOLUTE_LANE ("ONI_"): bind lane `lane` of ONI_PROP_SOLUTE_MASS to a
+ * species, after every load. Solubility (kg/kg solvent) = solubility293 + slope*(T-293.15),
+ * clamped at 0; +inf never precipitates. The aqueous formation enthalpy (J/kg) prices every
+ * reaction term bound to the lane; the element's ONI_ATTR_CHEM_FORMATION_ENTHALPY is the pure
+ * phase's, and the difference is the heat of solution. clear != 0 unbinds. */
+typedef struct OniSetSoluteLaneMessage {
+  int32_t lane;
+  int32_t speciesHash;
+  int32_t clear;
+  float   solubility293KgPerKg;
+  float   solubilitySlopePerK;
+  float   aqueousFormationEnthalpyJPerKg;
+} OniSetSoluteLaneMessage;
+ONI_SIM_STATIC_ASSERT(sizeof(OniSetSoluteLaneMessage) == 24, "ONI_ layout drift");
+
+/* The result of ONI_MSG_SET_CHEM_REACTION and of SIM_ChemApply. Wire values, append only. */
+typedef enum OniChemResult {
+  ONI_CHEM_OK               = 0,
+  ONI_CHEM_BAD_PAYLOAD      = 1,  /* short payload, null pointer, non-finite or negative argument */
+  ONI_CHEM_BAD_TERMS        = 2,  /* count out of range, kg <= 0, a species twice on one side */
+  ONI_CHEM_UNBALANCED       = 3,
+  ONI_CHEM_TABLE_FULL       = 4,
+  ONI_CHEM_UNKNOWN_REACTION = 5,
+  ONI_CHEM_UNKNOWN_ELEMENT  = 6,
+  ONI_CHEM_UNSET_ENTHALPY   = 7,
+  ONI_CHEM_SHORT_INPUT      = 8,
+  ONI_CHEM_NO_HEAT_CAPACITY = 9,
+  ONI_CHEM_ENERGY_DEFICIT   = 10, /* the products would be at or below 0 K */
+  ONI_CHEM_SMALL_OUTPUT     = 11,
+  ONI_CHEM_BAD_LANE         = 12, /* ONI_MSG_SET_SOLUTE_LANE: lane out of range, bad number */
+  ONI_CHEM_BAD_KIND         = 13  /* an unknown kind, or an INTERFACE row with no rate */
+} OniChemResult;
+
+/* SIM_ChemApply's in/out record: one species, its mass and its temperature. */
+typedef struct OniChemMass {
+  int32_t idHash;
+  float   kg;
+  float   temperatureK;
+} OniChemMass;
+ONI_SIM_STATIC_ASSERT(sizeof(OniChemMass) == 12, "chem mass layout drift");
+typedef struct OniChemApplySummary {
+  int32_t status;         /* OniChemResult; every field below is 0 unless status is ONI_CHEM_OK */
+  int32_t reactantCount;  /* out[0 .. reactantCount) are the reactants consumed */
+  int32_t productCount;   /* out[reactantCount .. +productCount) are the products made */
+  int32_t reserved;
+  double  enthalpyJ;      /* dH of this extent: sum(products kg * hf) - sum(reactants kg * hf) */
+  double  heatJ;          /* drivenJ - enthalpyJ: sensible heat the products carry away */
+  double  drivenJ;        /* the energy the caller supplied, echoed */
+} OniChemApplySummary;
+ONI_SIM_STATIC_ASSERT(sizeof(OniChemApplySummary) == 40, "chem apply summary layout drift");
 
 /* ONI6. One element falls up: the vertical sign of that element's turn in the liquid flow
  * kernel is inverted. -1 clears the effect. A real physics-kernel change. */
@@ -1060,7 +1193,11 @@ typedef enum OniLiquidPayloadReleaseReason {
   /* NOT a release: the free surface DISSOLVED gas out of the cell above. `amount` is NEGATIVE
    * (minus the kg absorbed) and the sim has already moved the gas; do nothing but count it.
    * `temperatureK` is the gas cell's. */
-  ONI_PAYLOAD_ABSORBED_SURFACE = 11
+  ONI_PAYLOAD_ABSORBED_SURFACE = 11,
+  /* NOT a release: an add of ONI_PROP_SOLUTE_MASS was refused because the cell holds no solvent,
+   * and its kg (positive, never in the grid) is handed back here. Route it elsewhere; adding it
+   * to the same cell again is refused again. */
+  ONI_PAYLOAD_RELEASED_NO_SOLVENT = 12
 } OniLiquidPayloadReleaseReason;
 
 /* One record of `sim.liquid_payload_released`: payload whose liquid left the grid. */
@@ -1648,7 +1785,9 @@ typedef struct OniConduitPhaseProposal {
   float    sourceTemperatureK;
   float    convertedMassKg;
   float    boundaryK;          /* the pressure-adjusted transition temperature it crossed */
-  float    pressurePa;         /* the run (or headspace) pressure that boundary came from */
+  float    pressurePa;         /* the pressure that boundary came from: a condensing
+                                * or evaporating species' OWN partial pressure in the run (or
+                                * headspace); BOIL_CONTENTS the headspace total */
   float    latentHeatJPerKg;
 } OniConduitPhaseProposal;
 ONI_SIM_STATIC_ASSERT(sizeof(OniConduitPhaseProposal) == 44, "conduit phase proposal drift");
@@ -1902,7 +2041,9 @@ ONI_SIM_API int32_t  SIM_RoomAggregate(int32_t cellIdx, OniRoomAggregate* out);
  * caller that must promote BEFORE it adds gas -- a queued add of a different gas into a vanilla
  * gas cell displaces the resident whole rather than mixing (Klei's AddGas), so promote first.
  * Returns 1 promoted now (`outMovedKg`, if non-null, gets the vanilla kilograms absorbed), 0
- * already promoted (nothing touched), -1 no room (no world, invalid cell, solid cell).
+ * already promoted (nothing touched), -1 no room (no world, invalid cell, solid cell), -2
+ * refused: the room reaches its world's top row on a world with a live atmosphere
+ * boundary, so it is the open planet's air, which is never promoted (nothing touched).
  * Vanilla's published grid lags one frame behind it, like every promotion. */
 ONI_SIM_API int32_t  SIM_PromoteRoomWithGas(int32_t cellIdx, float* outMovedKg);
 /* Casts `count` rays, one per query, under ONE worker barrier, and writes one result per query
@@ -1912,6 +2053,21 @@ ONI_SIM_API int32_t  SIM_PromoteRoomWithGas(int32_t cellIdx, float* outMovedKg);
  * crossing once per ray. */
 ONI_SIM_API int32_t  SIM_QueryRaycast(const OniRaycastQuery* queries, OniRaycastResult* results,
                                       int32_t count);
+/* Chemistry: runs `extentKg` of reaction row `reactionId` on masses the CALLER
+ * holds (a building's Storage), touching no world state. `inputs[0 .. inputCount)` must name every
+ * reactant of the row with at least kgPerExtent * extentKg of it (extra entries are ignored;
+ * 1e-6 relative slack for the caller's own float rounding). `drivenJ` >= 0 is the work the
+ * caller puts in (a cell's electricity; 0 for a spontaneous reaction). On ONI_CHEM_OK, writes the
+ * reactants consumed then the products made into `out[0 .. capacity)`: every product at ONE
+ * temperature, the consumed reactants' m*cp*T plus `drivenJ - dH`, over the products' m*cp, with
+ * nothing floored (a result at or below 0 K is refused, ONI_CHEM_ENERGY_DEFICIT). Mass is exact to
+ * the row's balance and energy closes by construction. Deterministic: the same call gives the
+ * same bytes. Never waits on the sim worker, except once after an element table reload.
+ * Returns the OniChemResult, also written to `summary->status` (`summary` may be null). */
+ONI_SIM_API int32_t  SIM_ChemApply(int32_t reactionId, const OniChemMass* inputs,
+                                   int32_t inputCount, float extentKg, double drivenJ,
+                                   OniChemMass* out, int32_t capacity,
+                                   OniChemApplySummary* summary);
 /* ---- Conduit runs. All three run on the GAME thread, like Klei's own
  * ConduitTemperatureManager_* exports, and none waits on the sim worker: conduit state belongs
  * to the game thread (the worker does not touch it). Do not call them from a ConduitFlow job.
@@ -1997,20 +2153,30 @@ ONI_SIM_API int32_t  SIM_DebugRegistryState(uint8_t* out, int32_t capacity);
  * short form predates it and carries fewer. */
 ONI_SIM_API int32_t  SIM_DebugExtCellState(uint8_t* out, int32_t capacity);
 ONI_SIM_API int32_t  SIM_DebugExtCellStateAll(uint8_t* out, int32_t capacity);
+/* The lockstep state hash: FNV-1a over the published element, mass, temperature,
+ * radiation, disease index and count arrays, the random state, SIM_DebugExtCellStateAll's blob,
+ * SIM_DebugRegistryState's and SIM_DebugVisibilityState's. Peers compare it every N turns; a
+ * mixture desync moves it. 0 with no world. */
+ONI_SIM_API uint64_t SIM_ExtStateDigest();
+/* 1 while ONI_MSG_SET_VANILLA_LOCK holds, else 0. */
+ONI_SIM_API int32_t  SIM_ExtVanillaLock();
 /* Layer C3's census: ONI_EFFERVESCENCE_CENSUS_FIELDS doubles, cumulative since the sim was
  * initialised -- passes, then columns, fizzing cells and kilograms released by what capped each
  * column (gas, a gap weighed by its gas neighbours, genuine vacuum, confined). */
 ONI_SIM_API int32_t  SIM_DebugEffervescenceCensus(double* out, int32_t capacity);
-/* hydrostatics' census (phases H1 + H2): ONI_HYDRO_CENSUS_FIELDS doubles. See kHydroCensus* in
+/* hydrostatics' census (phases H1 + H2 + H4): ONI_HYDRO_CENSUS_FIELDS doubles. See kHydroCensus* in
  * sim_abi_ext.h for what each one counts. Returns the field count always and copies
  * min(capacity, fields); 0 with no sim. */
-#define ONI_HYDRO_CENSUS_FIELDS 17
+#define ONI_HYDRO_CENSUS_FIELDS 19
 ONI_SIM_API int32_t  SIM_DebugHydrostaticCensus(double* out, int32_t capacity);
 /* Mixture condensation's census, ONI_MIXTURE_PHASE_CENSUS_FIELDS doubles
  * in kMixturePhaseCensus* order (sim_abi_ext.h): kg condensed, its gas and liquid m c T, latent
- * kJ released, kg refused by a delivery gate, drops. Cumulative since the sim was initialised.
+ * kJ released, kg refused by a delivery gate, drops; then the thin film's evaporation into a
+ * mixture cell: kg, its liquid and gas m c T, latent kJ taken; then kg of thin film the clear
+ * deleted, by the gate that stopped its evaporation (kMixturePhaseCensusFilm*Kg).
+ * Cumulative since the sim was initialised.
  * Returns the field count always and copies min(capacity, fields); 0 with no sim. */
-#define ONI_MIXTURE_PHASE_CENSUS_FIELDS 6
+#define ONI_MIXTURE_PHASE_CENSUS_FIELDS 19
 ONI_SIM_API int32_t  SIM_DebugMixturePhaseCensus(double* out, int32_t capacity);
 
 /* hydrostatics' readers (phase H3). Both read the field the last hydrostatic pass left and

@@ -279,6 +279,73 @@ inline PairExchange ExchangeTemperatures(double tc, double cc, double th, double
   return out;
 }
 
+// BACKWARDS PHYSICS, `ReverseHeatFlow` (tunables.def): the same pair, run backwards. Heat `q`
+// leaves the COLD cell and arrives at the hot one, priced by the same `k * dt * delta` and held by
+// the same quarter clamp, so each side moves by at most a quarter of the difference and the two
+// changes are equal and opposite in energy. The equilibrium clamp has no meaning backwards; its
+// place is taken by `cap`: the step is cut so that the pair's difference after it,
+// `delta + q/cc + q/ch`, is never more than `cap`, and a pair already at or past it moves nothing
+// here (the kernel conducts it forwards instead, but only down to the cap:
+// `CappedForwardExchangeTemperatures` below). Without the cap the exchange is unstable by
+// construction -- every gradient would grow until one side hit the kernel's 1 K floor.
+//
+// The sweep is Jacobi: every pair reads the frame-start snapshot and a cell's changes from all its
+// pairs are summed (StepConduction). A cell has up to four pairs, and each one limited to the
+// whole of its own room can push the cell past the cap with the others' help. So the room (and
+// the forward excess below) is shared out four ways, `kReversePairsPerCell`: each pair takes at
+// most a quarter of what is left to the cap per substep, and the gradient closes on the cap
+// geometrically instead of overshooting it. With the whole room per pair a copper bar cycled
+// through three states and a copper plate wandered with gaps up to 69 K on a 50 K cap; shared
+// four ways both come to rest at the cap.
+constexpr double kReversePairsPerCell = 4.0;
+inline PairExchange ReverseExchangeTemperatures(double tc, double cc, double th, double ch,
+                                                float k_pair, double dt, double cap) {
+  const double delta = th - tc;
+  const double quarter = delta * 0.25;
+  double q = delta * static_cast<double>(k_pair) * dt;
+  const double qc = quarter * cc, qh = quarter * ch;
+  if (qc < q) q = qc;
+  if (qh < q) q = qh;
+  const double room = (cap - delta) / (1.0 / cc + 1.0 / ch) / kReversePairsPerCell;
+  if (room < q) q = room;
+  if (q < 0.0) q = 0.0;
+  PairExchange out;
+  out.cold = static_cast<float>(tc - q / cc);
+  out.hot = static_cast<float>(th + q / ch);
+  return out;
+}
+
+// BACKWARDS PHYSICS, the other half: a pair at or past `cap` conducts forwards, as Klei's
+// `ExchangeTemperatures`, but its `q` is also held to the excess over the cap,
+// `(delta - cap) / (1/cc + 1/ch)`, the mirror of the reverse `room` term above and shared four
+// ways like it, so the pair's difference after it is never less than `cap`. Klei's full step
+// would drop such a pair far below
+// the cap, and because the sweep sums every pair's change against the frame-start snapshot, a cell
+// pumped by two reverse pairs overshoots the cap, falls back far below it and climbs again: a
+// period-3 cycle (52.7 K, 39.2 K, 48.1 K on a 50 K cap, copper bar) instead of a held
+// gradient. With the excess bound the held state is a fixed point at the cap.
+inline PairExchange CappedForwardExchangeTemperatures(double tc, double cc, double th, double ch,
+                                                      float k_pair, double dt, double cap) {
+  const double delta = th - tc;
+  const double teq = (tc * cc + th * ch) / (cc + ch);
+  const double quarter = delta * 0.25;
+  double q = delta * static_cast<double>(k_pair) * dt;
+  const double qc = quarter * cc, qh = quarter * ch;
+  if (qc < q) q = qc;
+  if (qh < q) q = qh;
+  const double excess = (delta - cap) / (1.0 / cc + 1.0 / ch) / kReversePairsPerCell;
+  if (excess < q) q = excess;
+  if (q < 0.0) q = 0.0;
+  double lo = tc + q / cc;
+  if (teq < lo) lo = teq;
+  double hi = th + (-1.0 / ch) * q;
+  if (hi < teq) hi = teq;
+  PairExchange out;
+  out.cold = static_cast<float>(lo);
+  out.hot = static_cast<float>(hi);
+  return out;
+}
+
 inline float HeatCapacity(const ElementTable& table, const PhaseEntry& e) {
   return e.mass * table.SpecificHeat(e.element);
 }
@@ -446,6 +513,24 @@ inline void StepConduction(World* w, const ElementTable& table, size_t ri,
   const float clamp_lo = tun.conduction_min_temperature;
   const float clamp_hi = tun.conduction_max_temperature;
   const double dt = static_cast<double>(tun.substep_seconds);
+  // BACKWARDS PHYSICS (tunables.def `ReverseHeatFlow`, `ReverseHeatMaxDelta`). Off by default,
+  // and then `exchange` below is Klei's `ExchangeTemperatures` for every pair, element or mixture.
+  // On, a pair inside the cap runs backwards and one past it forwards down to the cap, which is
+  // what holds every reversed gradient at the cap.
+  const bool reverse_heat = tun.reverse_heat_flow != 0;
+  const float reverse_cap = tun.reverse_heat_max_delta;
+  auto pair_exchange = [&](float delta, double tc, double cc, double th, double ch,
+                           float k) -> PairExchange {
+    if (reverse_heat) {
+      if ((delta > 0.0f ? delta : -delta) < reverse_cap) {
+        return ReverseExchangeTemperatures(tc, cc, th, ch, k, dt,
+                                           static_cast<double>(reverse_cap));
+      }
+      return CappedForwardExchangeTemperatures(tc, cc, th, ch, k, dt,
+                                               static_cast<double>(reverse_cap));
+    }
+    return ExchangeTemperatures(tc, cc, th, ch, k, dt);
+  };
 
   // Temperatures as they were at the start of the frame.
   static thread_local std::vector<float> start;
@@ -614,15 +699,16 @@ inline void StepConduction(World* w, const ElementTable& table, size_t ri,
     if (!(k > 0.0f)) { ONI_CC(no_k); return false; }
 
     const float c_m = hc_m + thermal_bonus[m];
-    const float c_n = HeatCapacity(table, pn) + thermal_bonus[n];
+    const float c_n = HeatCapacity(table, pn) + thermal_bonus[n] +
+                      static_cast<float>(gas::GasHeatCapacity(*w, table, n));
     const float ca = m_first ? c_m : c_n, cb = m_first ? c_n : c_m;
     ONI_CC(writes);
     PhaseEntry& a = cells[ia];
     PhaseEntry& b = cells[ib];
     const bool a_hot = delta > 0.0f;
     const PairExchange x =
-        a_hot ? ExchangeTemperatures(start[ib], cb, start[ia], ca, k, dt)
-              : ExchangeTemperatures(start[ia], ca, start[ib], cb, k, dt);
+        a_hot ? pair_exchange(delta, start[ib], cb, start[ia], ca, k)
+              : pair_exchange(delta, start[ia], ca, start[ib], cb, k);
     const float new_a = a_hot ? x.hot : x.cold;
     const float new_b = a_hot ? x.cold : x.hot;
     a.temperature = new_a - start[ia] + a.temperature;
@@ -643,6 +729,7 @@ inline void StepConduction(World* w, const ElementTable& table, size_t ri,
       }
     }
     gas::WakeMixtureCell(*w, rooms, m);
+    if (w->GasOccupiedMask(n)) gas::WakeMixtureCell(*w, rooms, n);
     return true;
   };
 
@@ -674,7 +761,11 @@ inline void StepConduction(World* w, const ElementTable& table, size_t ri,
       if (!mixture_conduction) return false;
       const bool own_a = gas::IsMixtureOwnedCell(*w, rooms, ia);
       const bool own_b = gas::IsMixtureOwnedCell(*w, rooms, ib);
-      if (own_a && own_b) return false;
+      if (own_a && own_b) {
+        if (table.Phase(cells[ib].element) == kStateLiquid) return conduct_mixture(ia, ib, ia, ib);
+        if (table.Phase(cells[ia].element) == kStateLiquid) return conduct_mixture(ib, ia, ia, ib);
+        return false;
+      }
       if (own_a) return conduct_mixture(ia, ib, ia, ib);
       if (own_b) return conduct_mixture(ib, ia, ia, ib);
       if (!gas::HoldsCondensedMass(*w, table, ia) || !gas::HoldsCondensedMass(*w, table, ib)) {
@@ -769,8 +860,8 @@ inline void StepConduction(World* w, const ElementTable& table, size_t ri,
     if (exchange) {
     const bool a_hot = delta > 0.0f;
     const PairExchange x =
-        a_hot ? ExchangeTemperatures(start[ib], cb, start[ia], ca, k, dt)
-              : ExchangeTemperatures(start[ia], ca, start[ib], cb, k, dt);
+        a_hot ? pair_exchange(delta, start[ib], cb, start[ia], ca, k)
+              : pair_exchange(delta, start[ia], ca, start[ib], cb, k);
     const float new_a = a_hot ? x.hot : x.cold;
     const float new_b = a_hot ? x.cold : x.hot;
 
@@ -1082,6 +1173,8 @@ inline float AmbientPressureAtLiquidCellPa(const World& w, const ElementTable& t
   // Half its own mass, because the pressure wanted is the one at this cell and not the one
   // under it. See the note above.
   double column_kg = 0.5 * static_cast<double>(cells[static_cast<size_t>(y) * pw + x].mass);
+  const size_t local = static_cast<size_t>(y) * pw + x;
+  if (w.GasOccupiedMask(local)) return gas::CellPressure(w, table, local);
   float gas_pa = 0.0f;
   // Game rows only. Padded row `GameHeight()` is the top of the world and row `GameHeight()+1`
   // is the border ring, which is storage rather than a cell anything is in. A column that
@@ -1091,6 +1184,8 @@ inline float AmbientPressureAtLiquidCellPa(const World& w, const ElementTable& t
   const int32_t top = w.GameHeight();
   for (int32_t yy = y + 1; yy <= top; ++yy) {
     const PhaseEntry& c = cells[static_cast<size_t>(yy) * pw + x];
+    const size_t p = static_cast<size_t>(yy) * pw + x;
+    if (w.GasOccupiedMask(p)) { gas_pa = gas::CellPressure(w, table, p); break; }
     if (c.mass <= 0.0f) break;  // vacuum: the column is open and nothing presses on it
     const uint8_t phase = table.Phase(c.element);
     if (phase == kStateLiquid) {
@@ -1169,6 +1264,12 @@ struct PhaseRules {
   float overshoot = g_tunables.transition_overshoot;
   float small_freeze_ore_ratio = g_tunables.small_freeze_ore_ratio;
   float ore_min_kg = g_tunables.transition_ore_min_kg;
+  // BACKWARDS PHYSICS (tunables.def rows 154 and 157). Off by default, and `TransitionCell`
+  // tests `reversed` before anything else, so an ordinary world takes Klei's branch unchanged.
+  bool reversed = g_tunables.reverse_phase_changes != 0;
+  // A gas that condenses under inverted gravity condenses in place: the game's falling-liquid
+  // particle would fall down. Read once here like the rest, for the condensation drop below.
+  bool gravity_inverted = g_tunables.gravity_inverted != 0;
 };
 
 // `CellAccessor::ClearDisease`, and `CellSOA::ClearDisease` is the
@@ -1201,6 +1302,23 @@ inline void ModifyCellDiseaseCount(World* w, size_t cell, int32_t delta) {
 }
 
 inline void ClearCell(World* w, const ElementTable& table, size_t cell, int32_t payload_reason);
+
+// THE SMALL-FREEZE RULE's test (see `TransitionCellApply`), on its own so that `TransitionCell`'s
+// gas preflight asks the same question the apply does: a freeze this rule turns into ore leaves
+// the cell empty, so a film's resident gas needs no evacuation for it. `mass` is the cell's mass
+// after the ore share, which is what the apply tests.
+inline bool SmallFreezeDropsOre(const World& w, const ElementTable& table, int32_t x, int32_t y,
+                                float mass, uint16_t target, bool cooling, bool has_ores,
+                                const PhaseRules& rules, const uint8_t* visible,
+                                bool debug_editing) {
+  if (!(cooling && !rules.reversed && mass > 0.0f && table.IsSolid(target) && has_ores &&
+        mass / table.At(target).defaultValues.mass <= rules.small_freeze_ore_ratio)) {
+    return false;
+  }
+  const int32_t game = (y - 1) * w.GameWidth() + (x - 1);
+  return game >= 0 && static_cast<size_t>(game) < w.GameCount() &&
+         (debug_editing || (visible != nullptr && visible[static_cast<size_t>(game)] != 0));
+}
 
 // The rare half of `TransitionCell`: everything after it has found a target. Out of line so
 // that the half every cell runs stays small enough to inline into `StepStateChange` in every
@@ -1294,29 +1412,33 @@ ONI_TRANSITION_COLD inline bool TransitionCellApply(
   // is cleared. `SpawnOre` is called with `force = isDebugEditing`, so it refuses a cell the
   // game cannot see; a refused cell freezes in place like any other. Water freezing in a
   // shallow pool drops ice debris this way rather than leaving thin ice tiles.
-  if (cooling && c.mass > 0.0f && table.IsSolid(target) && ores != nullptr &&
-      c.mass / table.At(target).defaultValues.mass <= rules.small_freeze_ore_ratio) {
+  //
+  // BACKWARDS PHYSICS: not under `ReversePhaseChanges`. A reversed freeze is water heated PAST
+  // boiling, so its ice is hotter than ice's melting point; as ore it leaves the grid, where the
+  // game's own item code melts it forwards straight back into water -- shallow pools (anything at
+  // or under 800 kg a cell) never stayed frozen (2700 kg
+  // of water held at 374.1 K, 0 kg of ice). A reversed freeze stays a cell, and the reversal
+  // holds it (Ice has no low transition).
+  if (SmallFreezeDropsOre(*w, table, x, y, c.mass, target, cooling, ores != nullptr, rules,
+                          visible, debug_editing)) {
     const int32_t game = (y - 1) * w->GameWidth() + (x - 1);
-    if (game >= 0 && static_cast<size_t>(game) < w->GameCount() &&
-        (debug_editing || (visible != nullptr && visible[static_cast<size_t>(game)] != 0))) {
-      ores->push_back({game, target, c.mass, c.temperature, w->DiseaseIdx(i),
-                       w->Disease()[i].count});
-      {
-        // The whole of every other disease goes with it; `ClearCell` below clears the slots.
-        ExtraGerms whole_extra;
-        LoadExtraGermsLive(*w, i, &whole_extra);
-        HandOffExtraGerms(w, ext::kExtraDiseaseHandedOffOre, game, whole_extra,
-                          whole_extra.count);
-      }
-      const double whole_before = GridCellEnergy(*w, table, i);
-      w->NoteOre(c.mass);
-      c.mass = 0.0f;
-      ClearCell(w, table, i, ext::kPayloadReleasedCleared);
-      const double whole = -whole_before;
-      w->NoteTransitionOre(whole);
-      w->NotePhaseChange(GridCellEnergy(*w, table, i) - transition_before - ore_energy - whole);
-      return true;
+    ores->push_back({game, target, c.mass, c.temperature, w->DiseaseIdx(i),
+                     w->Disease()[i].count});
+    {
+      // The whole of every other disease goes with it; `ClearCell` below clears the slots.
+      ExtraGerms whole_extra;
+      LoadExtraGermsLive(*w, i, &whole_extra);
+      HandOffExtraGerms(w, ext::kExtraDiseaseHandedOffOre, game, whole_extra,
+                        whole_extra.count);
     }
+    const double whole_before = GridCellEnergy(*w, table, i);
+    w->NoteOre(c.mass);
+    c.mass = 0.0f;
+    ClearCell(w, table, i, ext::kPayloadReleasedCleared);
+    const double whole = -whole_before;
+    w->NoteTransitionOre(whole);
+    w->NotePhaseChange(GridCellEnergy(*w, table, i) - transition_before - ore_energy - whole);
+    return true;
   }
   // THE CONDENSATION DROP, the same low branch when the target is NOT a solid: a gas that
   // condenses goes to the game whole, as a falling-liquid record, and the cell is cleared. It is
@@ -1338,7 +1460,8 @@ ONI_TRANSITION_COLD inline bool TransitionCellApply(
   // the cell's germs. Klei does not test the mass, so a cell an ore share emptied would still
   // push a zero-mass record; no element's condensation carries an ore, and this does the same.
   // The ledger prices what left as the liquid the game will hold, like `StepFlow`'s spawn.
-  if (cooling && falling != nullptr && !w->Headless() && !table.IsSolid(target) &&
+  if (cooling && falling != nullptr && !w->Headless() && !rules.gravity_inverted &&
+      !table.IsSolid(target) &&
       !(w->Properties()[i - static_cast<size_t>(pw)] & kLiquidImpermeable)) {
     const int32_t game = (y - 1) * w->GameWidth() + (x - 1);
     const Element& te = table.At(target);
@@ -1422,7 +1545,33 @@ inline bool TransitionCell(World* w, const ElementTable& table, int32_t x, int32
   int32_t ore_id = 0;
   float ore_share = 0.0f;
   bool cooling = false;
-  if (c.temperature > e.highTemp + rules.margin &&
+  if (rules.reversed) {
+    // BACKWARDS PHYSICS, `ReversePhaseChanges` (tunables.def). The vanilla thresholds and the
+    // vanilla margin, the other side's target. Past the high line the cell takes its LOW
+    // transition (with that transition's ore, and the low side's `cooling`, which picks the
+    // small-freeze and condensation-drop rules that belong to the product); past the low line it
+    // takes its HIGH one. An element missing either transition never changes, which is what
+    // keeps the ice a boiled pool becomes from melting straight back across the same line.
+    //
+    // The overshoot still pulls the temperature back towards the line it crossed. Klei's
+    // condensation and boiling rules are not asked: they are pressure gates for the forward
+    // direction, and no registered rule describes a backwards one.
+    if (e.highTempTransitionIdx == kNoElement || e.lowTempTransitionIdx == kNoElement) {
+      return false;
+    }
+    if (c.temperature > e.highTemp + rules.margin) {
+      target = e.lowTempTransitionIdx;
+      new_temperature = c.temperature - rules.overshoot;
+      cooling = true;
+      ore_id = e.lowTempTransitionOreID;
+      ore_share = e.lowTempTransitionOreMassConversion;
+    } else if (c.temperature < e.lowTemp - rules.margin) {
+      target = e.highTempTransitionIdx;
+      new_temperature = c.temperature + rules.overshoot;
+      ore_id = e.highTempTransitionOreID;
+      ore_share = e.highTempTransitionOreMassConversion;
+    }
+  } else if (c.temperature > e.highTemp + rules.margin &&
       e.highTempTransitionIdx != kNoElement &&
       BoilingAllowed(*w, table, c, x, y, e.highTempTransitionIdx, rules.boiling)) {
     target = e.highTempTransitionIdx;
@@ -1439,9 +1588,26 @@ inline bool TransitionCell(World* w, const ElementTable& table, int32_t x, int32
     ore_share = e.lowTempTransitionOreMassConversion;
   }
   if (target == kNoElement || static_cast<int32_t>(target) >= table.Count()) return false;
-  return TransitionCellApply(w, table, x, y, i, pw, c, target, new_temperature, ore_id,
+  if (w->GasOccupiedMask(i) && !(gas::GasVolumeForLiquid(table, target, c.mass) > 0.0f) &&
+      !SmallFreezeDropsOre(*w, table, x, y,
+                           ore_id != 0 && table.HasHash(ore_id) &&
+                                   rules.ore_min_kg < ore_share * c.mass
+                               ? c.mass - ore_share * c.mass
+                               : c.mass,
+                           target, cooling, ores != nullptr, rules, visible, debug_editing)) {
+    // The building and state-change callers share this choke point. Reconstruct geometry
+    // only for an occupied cell actually closing; a failed evacuation refuses the transition.
+    // A small freeze that drops ore empties the cell, so it needs no evacuation.
+    gas::RoomGraph graph = gas::BuildRoomGraph(*w, table, w->GameWidth(), w->GameHeight());
+    if (!gas::EvictMixture(*w, table, &graph, i, 0, true)) return false;
+  }
+  const double resident_hc = gas::GasHeatCapacity(*w, table, i);
+  const float resident_t = c.temperature;
+  const bool changed = TransitionCellApply(w, table, x, y, i, pw, c, target, new_temperature, ore_id,
                              ore_share, cooling, ores, rules, out_previous, visible,
                              debug_editing, falling);
+  gas::SettleResidentGas(*w, table, i, resident_hc, resident_t);
+  return changed;
 }
 
 // KLEI'S LOAD-TIME STATE TRANSITION, `DoLoadTimeStateTransition`, gated by the
@@ -1482,6 +1648,11 @@ inline void LoadTimeStateTransitions(World* w, const ElementTable& table) {
   const World::PaddedRect r = w->LastLoadRect();
   const int32_t pw = w->PaddedWidth();
   const PhaseRules rules{table.AnyCondensationRules(), table.AnyPhaseCurves()};
+  // BACKWARDS PHYSICS: with `ReversePhaseChanges` on, Klei's forward load-time rule would undo
+  // the reversed world (the ice a boiled pool became loads at 374 K, past ice's own 276 K line,
+  // and would load as water). The first frame's `TransitionCell` applies the reversed rule to
+  // any cell that is out of range, so the load leaves every cell as saved.
+  if (rules.reversed) return;
   const uint16_t count = static_cast<uint16_t>(table.Count());
   for (int32_t y = r.y0; y < r.y1; ++y) {
     for (int32_t x = r.x0; x < r.x1; ++x) {
@@ -1808,7 +1979,7 @@ inline void SwapCells(World* w, size_t a, size_t b) {
   // Odour, and for the same reason: a gas-carried amount goes where its gas goes --
   // including the gas a falling liquid or a denser gas trades places with. (`StepGasDisplacement`
   // does not swap; it has its own two moves.)
-  w->GasPayloadSwap(a, b);
+  if (!w->GasOccupiedMask(a) && !w->GasOccupiedMask(b)) w->GasPayloadSwap(a, b);
   const uint8_t di = w->DiseaseIdx(a);
   w->MutableDiseaseIdx(a) = w->DiseaseIdx(b);
   w->MutableDiseaseIdx(b) = di;
@@ -1842,7 +2013,15 @@ inline bool DoDensityDisplacement(World* w, const ElementTable& table, size_t ce
   if (b.state != e.state) return false;
   if (NextRandom(w, tun.random_scale) <= probability) return false;
   if (e.molarMass > b.molarMass) {
+    if (w->GasOccupiedMask(cell) &&
+        !(gas::GasVolumeForLiquid(table, cells[below].element, cells[below].mass) > 0.0f)) return false;
+    if (w->GasOccupiedMask(below) &&
+        !(gas::GasVolumeForLiquid(table, cells[cell].element, cells[cell].mass) > 0.0f)) return false;
+    const double h0 = gas::GasHeatCapacity(*w, table, cell), h1 = gas::GasHeatCapacity(*w, table, below);
+    const float t0 = cells[cell].temperature, t1 = cells[below].temperature;
     SwapCells(w, cell, below);
+    gas::SettleResidentGas(*w, table, cell, h0, t0);
+    gas::SettleResidentGas(*w, table, below, h1, t1);
     // Announced. The convection swap at the bottom of this function is **not**: it is a bare
     // `SwapCells` with nothing after it but the return. The game is inconsistent here — the
     // shuffle announces its same-element swaps and this one does not — so the inconsistency
@@ -1854,6 +2033,10 @@ inline bool DoDensityDisplacement(World* w, const ElementTable& table, size_t ce
   if (cells[below].element != cells[cell].element) return false;
   if (cells[below].temperature <= cells[cell].temperature) return false;
   if ((e.state & kStateMask) == kStateLiquid) {
+    // Energy ledger: the float mean below does not conserve m c T to the bit (two 1000 kg water
+    // cells lose or gain a few hundred J an event), so it is charged over the pair as a move;
+    // read-only, so vanilla is unchanged.
+    const MoverCharge mover_charge(w, table, cell, below);
     // Liquid equalises instead of swapping: both cells take the combined temperature and
     // no mass moves. `FastCalculateCombinedTemperature` is a mass-weighted
     // mean **clamped back between its two inputs**, the same shape as
@@ -1864,7 +2047,12 @@ inline bool DoDensityDisplacement(World* w, const ElementTable& table, size_t ce
     const float t1 = cells[below].temperature;
     const float m0 = cells[cell].mass;
     const float m1 = cells[below].mass;
-    const float mix = (m0 * t0 + m1 * t1) / (m0 + m1);
+    float mix = (m0 * t0 + m1 * t1) / (m0 + m1);
+    if (w->GasOccupiedMask(cell) || w->GasOccupiedMask(below)) {
+      const double h0 = static_cast<double>(m0) * e.specificHeatCapacity + gas::GasHeatCapacity(*w, table, cell);
+      const double h1 = static_cast<double>(m1) * e.specificHeatCapacity + gas::GasHeatCapacity(*w, table, below);
+      mix = static_cast<float>((h0 * t0 + h1 * t1) / (h0 + h1));
+    }
     // An unordered compare keeps `t1`; the second test keeps `mix` only when `mix >= t0`.
     // Reached only when `t1 > t0`, so this is a clamp to `[t0, t1]` written the long way.
     const float t = !(t1 >= mix) ? t1 : (mix >= t0 ? mix : t0);
@@ -1977,7 +2165,10 @@ inline void GasShuffle(World* w, const ElementTable& table, size_t cell, int32_t
   std::vector<PhaseEntry>& cells = w->Phases();
   // The captured element, for the same reason `DoDensityDisplacement` takes one.
   const Element& src = table.At(src_element);
-  const ptrdiff_t offsets[3] = {dir, -dir, -static_cast<ptrdiff_t>(pw)};
+  // BACKWARDS PHYSICS, `GravityInverted`: the third candidate is the cell gravity points at.
+  const ptrdiff_t down = tun.gravity_inverted != 0 ? static_cast<ptrdiff_t>(pw)
+                                                   : -static_cast<ptrdiff_t>(pw);
+  const ptrdiff_t offsets[3] = {dir, -dir, down};
   const bool needs_denser[3] = {false, false, true};
 
   float best = FLT_MAX;
@@ -2021,7 +2212,7 @@ inline void ClearCell(World* w, const ElementTable& table, size_t cell,
   // Odour, the same rule for a gas-carried amount minus the record: whatever is still
   // here is dropped, so a cell cleared and refilled within one substep does not hand the old
   // gas's odour to the new one before `StepPayloadMixing`'s scrub would have caught it.
-  w->GasPayloadDrop(cell);
+  if (!w->GasOccupiedMask(cell)) w->GasPayloadDrop(cell);
   // Most callers reach here having already moved the cell's mass somewhere, so this charges
   // nothing. The ones that do not are the point: `cleared` is where a deletion nobody
   // thought of shows up, instead of quietly becoming drift with no name on it.
@@ -2031,8 +2222,9 @@ inline void ClearCell(World* w, const ElementTable& table, size_t cell,
     // each other. Charged HERE rather than at the callers deliberately: this is the one
     // place every clearing path passes through, and every guard elsewhere in the sim
     // (cellmod.h's CellEnergyCharge, DoDisplacement's pair) is placed to stop short of it
-    // so that nothing is counted twice.
-    w->NoteClearedEnergy(-GridCellEnergy(*w, table, cell));
+    // so that nothing is counted twice. The walk is gated on `EnergyLedgerEnabled()` like
+    // `MoverCharge`'s; the mass above is not, it costs one add.
+    if (w->EnergyLedgerEnabled()) w->NoteClearedEnergy(-GridCellEnergy(*w, table, cell));
   }
   cells[cell].element = table.VacuumIndex();
   cells[cell].mass = 0.0f;
@@ -2248,6 +2440,10 @@ inline bool SpawnFallingLiquid(World* w, const ElementTable& table,
                                uint8_t disease_idx, int32_t disease_count,
                                const Tunables& tun) {
   if (falling == nullptr || w->Headless()) return false;
+  // BACKWARDS PHYSICS, `GravityInverted` (tunables.def): the game's particle falls down, so with
+  // gravity pointing up nothing is handed over and every caller takes its in-grid branch, as it
+  // does on a headless world.
+  if (tun.gravity_inverted != 0) return false;
   const std::vector<uint8_t>& props = w->Properties();
   if (props[at - static_cast<size_t>(w->PaddedWidth())] & kLiquidImpermeable) return false;
   const int64_t game = w->GameIndex(at);
@@ -2665,8 +2861,11 @@ inline void OffGasTransfer(World* w, const ElementTable& table, const Element& s
     // Charged here rather than in `ClearCell`, because this path does not call it -- it
     // open-codes the same three writes. Kept in the same bucket so "what was destroyed
     // outright" stays one number wherever it happened.
-    cleared_here = -GridCellEnergy(*w, table, to);
-    w->NoteClearedEnergy(cleared_here);
+    // Gated like `ClearCell`'s; `cleared_here` feeds only the sublimation book below.
+    if (w->EnergyLedgerEnabled()) {
+      cleared_here = -GridCellEnergy(*w, table, to);
+      w->NoteClearedEnergy(cleared_here);
+    }
     cells[to].element = src.sublimateIndex;
     ClearCellDisease(w, to);
     cells[to].mass = 0.0f;
@@ -2838,6 +3037,10 @@ inline void UnstableFallSwap(World* w, const ElementTable& table, size_t cell, i
     }
     // `CellSOA` swaps seven arrays here and the cell properties are not one of them, so a
     // tile falling past a wall keeps the wall's permeability where it was.
+    if (w->GasOccupiedMask(below)) {
+      gas::RoomGraph graph = gas::BuildRoomGraph(*w, table, w->GameWidth(), w->GameHeight());
+      if (!gas::EvictMixture(*w, table, &graph, below, 0, true)) return;
+    }
     SwapCells(w, below, cur);
     // The inlined `ChangeSubstance` — same game-index
     // arithmetic, same push, same `|= 0x1f`. It names the cell the material just left, so
@@ -2847,11 +3050,37 @@ inline void UnstableFallSwap(World* w, const ElementTable& table, size_t cell, i
   }
 }
 
+// BACKWARDS PHYSICS, `GravityInverted` (tunables.def): `UnstableFallSwap` mirrored. The solid is
+// walked UP through the grid, swapping with whatever is above it, until a solid stops it. It
+// replaces the hand-off to the game as well as the headless swap: the game's falling entity
+// would fall down. A separate function so that Klei's own walk above stays exactly as it was.
+inline void UnstableRiseSwap(World* w, const ElementTable& table, size_t cell, int32_t pw) {
+  std::vector<PhaseEntry>& cells = w->Phases();
+  const size_t stride = static_cast<size_t>(pw);
+  size_t cur = cell;
+  while (cur + stride < cells.size()) {
+    const size_t above = cur + stride;
+    if (table.Phase(cells[above].element) == kStateSolid) {
+      w->TouchSubstance(cur);
+      return;
+    }
+    if (w->GasOccupiedMask(above)) {
+      gas::RoomGraph graph = gas::BuildRoomGraph(*w, table, w->GameWidth(), w->GameHeight());
+      if (!gas::EvictMixture(*w, table, &graph, above, 0, true)) return;
+    }
+    SwapCells(w, above, cur);
+    w->TouchSubstance(cur);
+    cur = above;
+  }
+}
+
 inline void UnstableCheckBasic(World* w, const ElementTable& table, size_t cell, int32_t pw,
                                std::vector<UnstableCellInfo>* unstable, const Tunables& tun) {
   std::vector<PhaseEntry>& cells = w->Phases();
   const std::vector<uint8_t>& props = w->Properties();
-  const size_t below = cell - static_cast<size_t>(pw);
+  // BACKWARDS PHYSICS: under `GravityInverted` the cell that holds a solid up is the one above it.
+  const bool rises = tun.gravity_inverted != 0;
+  const size_t below = rises ? cell + static_cast<size_t>(pw) : cell - static_cast<size_t>(pw);
   const uint16_t below_element = cells[below].element;
 
   if (table.Phase(below_element) == kStateSolid || below_element == table.VoidIndex() ||
@@ -2869,6 +3098,10 @@ inline void UnstableCheckBasic(World* w, const ElementTable& table, size_t cell,
     return;
   }
 
+  if (rises) {
+    UnstableRiseSwap(w, table, cell, pw);
+    return;
+  }
   if (w->Headless()) {
     UnstableFallSwap(w, table, cell, pw);
     return;
@@ -3010,6 +3243,112 @@ struct OverfullDisplace {
 
 // `falling`, `visible` and `debug_editing` are `DoPartialMelt`'s, passed on to
 // `SpawnFallingLiquid` exactly as `StepFlow` passes them.
+// LIQUID LAYER, THE THIN FILM.
+//
+// `StepPostProcess` clears a liquid cell under `thin_liquid_kg` to vacuum, which is the game's
+// `Evaporate` and deletes the mass. In a mixture-owned cell the film has a real place to go, the
+// cell's own gas slots, so there the clear hands this function the film it just removed and the
+// part the cell can evaporate enters the mixture as the liquid's own vapour.
+//
+// HOW MUCH follows Stationeers' liquid evaporation with the species' partial pressure: nothing
+// at or below the saturation temperature of the vapour already in the cell; at most
+// `n_max = (Psat(T) - p_vapour) V / (R T)`, uncapped at or above the critical temperature; and
+// at most what the heat above the saturation temperature affords, `E / L`. The ratio is 1.0: a
+// film under `thin_liquid_kg` is this grid's dust floor, the case Stationeers evaporates whole
+// (below its minimum valid mole count), and the clear is its only chance.
+//
+// WHO PAYS. The film is already off the grid, booked whole at the cell temperature by the
+// caller. The vapour enters at that temperature and the latent heat then comes out of the
+// cell's one shared temperature, priced over the slots and the new vapour: L1's condensation
+// (mixture_phase.h) run backwards, so a film that evaporates and later condenses returns the
+// same heat. The payer is the resident gas because a mixture cell has one temperature.
+//
+// REFUSALS keep today's clear for the whole film: a liquid whose high transition is not a gas,
+// a family with no registered curve (no saturation pressure and no latent heat to price it
+// with; a sealed room is then no different from a vanilla cell), and a cell whose eight slots
+// hold other species. Returns the kilograms that became vapour.
+inline float EvaporateThinFilm(World* w, const ElementTable& table, size_t i,
+                               const gas::RoomGraph* rooms, uint16_t film_element,
+                               float film_kg, const Tunables& tun) {
+  if (!(film_kg > 0.0f)) return 0.0f;
+  // Every refusal books the film it leaves to the clear, by gate (World::FilmGate).
+  const auto refuse = [w, film_kg](World::FilmGate gate) {
+    w->NoteFilmRefused(gate, film_kg);
+    return 0.0f;
+  };
+  if (!gas::IsMixtureOwnedCell(*w, rooms, i)) return refuse(World::kFilmGateNotOwned);
+  const int32_t count = table.Count();
+  if (static_cast<int32_t>(film_element) >= count) return refuse(World::kFilmGateNoFamily);
+  const Element& le = table.At(film_element);
+  const uint16_t vapour = le.highTempTransitionIdx;
+  if (vapour == kNoElement || static_cast<int32_t>(vapour) >= count)
+    return refuse(World::kFilmGateNoFamily);
+  if (table.Phase(vapour) != kStateGas) return refuse(World::kFilmGateNoFamily);
+  const Element& ge = table.At(vapour);
+  // The family must close: the curve is read off the gas member, for this liquid.
+  if (ge.lowTempTransitionIdx != film_element) return refuse(World::kFilmGateNoFamily);
+  CondensationRule rule;
+  if (!table.AnyCondensationRules() || !CondensationRuleOf(table, vapour, film_element, &rule))
+    return refuse(World::kFilmGateNoFamily);
+  const double latent_kj_per_kg = static_cast<double>(rule.curve.latent_j_per_kg) / 1000.0;
+  if (!(latent_kj_per_kg > 0.0)) return refuse(World::kFilmGateNoFamily);
+  const double molar = table.MolecularMassOf(vapour);
+  if (!(molar > 0.0)) return refuse(World::kFilmGateNoFamily);
+  const double t = w->Phases()[i].temperature;
+  if (!(t > 0.0)) return refuse(World::kFilmGateNoFamily);
+  const double volume = gas::GasVolume(*w, table, i, tun);
+  if (!(volume > 0.0)) return refuse(World::kFilmGateNoFamily);
+
+  int slot = gas::FindSlot(*w, i, vapour);
+  if (slot < 0 && w->GasOccupiedMask(i) == 0xFF)
+    return refuse(World::kFilmGateSlotsFull);  // eight other species
+  const double vapour_kg = slot >= 0 ? static_cast<double>(w->GasMass(i, slot)) : 0.0;
+  const double gas_r = tun.gas_constant_r;
+  const double partial_pa = vapour_kg * gas::kGramsPerKilogram / molar * gas_r * t / volume;
+  const double t_sat =
+      EvaporationTemperatureClampedK(rule.curve, static_cast<float>(partial_pa));
+  // Saturated, or too cold for this liquid's vapour.
+  if (!(t > t_sat)) return refuse(World::kFilmGateAtOrBelowSat);
+
+  double take = film_kg;
+  if (t < rule.curve.critical_k) {
+    // P_kPa = A T^B, the curve L1 reads the same way.
+    const double sat_pa = 1000.0 * rule.curve.a * std::pow(t, static_cast<double>(rule.curve.b));
+    const double room_kg =
+        (sat_pa - partial_pa) * volume / (gas_r * t) * molar / gas::kGramsPerKilogram;
+    if (!(room_kg > 0.0)) return refuse(World::kFilmGateSaturated);
+    if (take > room_kg) take = room_kg;
+  }
+  // The heat the cell holds above t_sat once `x` kg of vapour is in it, (H + x c_v)(t - t_sat),
+  // must cover x L.
+  const double slots_hc = gas::GasHeatCapacity(*w, table, i);
+  const double c_v = ge.specificHeatCapacity;
+  const double per_kg = latent_kj_per_kg - c_v * (t - t_sat);
+  if (per_kg > 0.0) {
+    const double afford = slots_hc * (t - t_sat) / per_kg;
+    if (take > afford) take = afford;
+  }
+  if (!(take > 0.0)) return refuse(World::kFilmGateNoHeat);
+
+  slot = gas::FindOrClaimSlot(*w, i, vapour);
+  if (slot < 0) return refuse(World::kFilmGateSlotsFull);
+  const float moved = static_cast<float>(take);
+  if (!(moved > 0.0f)) return refuse(World::kFilmGateNoHeat);
+  w->MutableGasMass(i, slot) += moved;
+  const double latent_kj = static_cast<double>(moved) * latent_kj_per_kg;
+  const double hc_after = slots_hc + static_cast<double>(moved) * c_v;
+  w->Phases()[i].temperature = static_cast<float>(t - latent_kj / hc_after);
+  w->MutableGasDirty(i) = 1;
+  w->MarkProjectDirty(i);
+  w->NoteFilmEvaporated(moved, static_cast<double>(moved) * le.specificHeatCapacity * t,
+                        static_cast<double>(moved) * c_v * t, latent_kj);
+  if (moved < film_kg) {
+    w->NoteFilmRefused(World::kFilmGateRemainder,
+                       static_cast<double>(film_kg) - static_cast<double>(moved));
+  }
+  return moved;
+}
+
 inline void StepPostProcess(World* w, const ElementTable& table, uint16_t rotation,
                             std::vector<UnstableCellInfo>* unstable, size_t ri,
                             std::vector<SpawnFallingLiquidInfo>* falling = nullptr,
@@ -3061,7 +3400,11 @@ inline void StepPostProcess(World* w, const ElementTable& table, uint16_t rotati
             // A wisp or an empty cell is deleted outright. Neither draws and neither exits —
             // both evaporation sites fall straight into `DoDensityDisplacement`.
             EvaporateWisp(w, table, i, dir, pw, tun);
-            const size_t below = i - static_cast<size_t>(pw);
+            // BACKWARDS PHYSICS, `GravityInverted`: "below" is the cell gravity points at, so
+            // a denser gas rises past a lighter one and a hotter cell of the same gas sinks.
+            const size_t down = tun.gravity_inverted != 0 ? static_cast<size_t>(pw)
+                                                          : -static_cast<size_t>(pw);
+            const size_t below = i + down;
             const bool consumed = DoDensityDisplacement(w, table, i, below,
                                                         tun.gas_displacement_probability,
                                                         src_element, tun, rooms);
@@ -3078,7 +3421,7 @@ inline void StepPostProcess(World* w, const ElementTable& table, uint16_t rotati
                                  tun, diseases) ||
                    DoPartialMelt(w, table, i, i + 1, rotation, falling, visible, debug_editing,
                                  tun, diseases) ||
-                   DoPartialMelt(w, table, i, i + static_cast<size_t>(pw), rotation, falling,
+                   DoPartialMelt(w, table, i, i - down, rotation, falling,
                                  visible, debug_editing, tun, diseases));
               if (!melted) GasShuffle(w, table, i, dir, pw, src_element, tun, rooms);
             }
@@ -3090,19 +3433,38 @@ inline void StepPostProcess(World* w, const ElementTable& table, uint16_t rotati
             // Under 0.01 kg the cell is not a liquid any more: `Evaporate` clears it to the
             // vacuum element at zero mass and zero temperature and nothing else runs. No draw.
             if (cells[i].mass < tun.thin_liquid_kg) {
+              const uint16_t film_element = cells[i].element;
+              const float film_kg = cells[i].mass;
               w->NoteThinLiquid(cells[i].mass);
               w->NoteThinLiquidEnergy(-GridCellEnergy(*w, table, i));
               cells[i].element = table.VacuumIndex();
               cells[i].mass = 0.0f;
-              cells[i].temperature = 0.0f;
+              // The same guard as ClearCell: a promoted room's mixture slots share this
+              // cell's temperature, and GridCellEnergy above books only the film's own
+              // m*c*T, so zeroing T under occupied slots would delete the slots' heat
+              // unbooked (0.005 kg of film under 1 kg of O2 at 600 K loses 603 kJ).
+              // Byte-identical with no slots.
+              if (w->GasOccupiedMask(i) == 0) {
+                cells[i].temperature = 0.0f;
+                w->NoteFilmRefused(World::kFilmGateNoSlots, film_kg);
+              }
+              // A mixture-owned cell has somewhere for the film to go: its own slots. What the
+              // cell's heat and its vapour pressure allow becomes vapour there and pays its
+              // latent heat; the rest is cleared as above.
+              // Inert with no promoted room, so byte-identical everywhere else.
+              else if (rooms != nullptr) EvaporateThinFilm(w, table, i, rooms, film_element,
+                                                           film_kg, tun);
+              else w->NoteFilmRefused(World::kFilmGateNoRooms, film_kg);
               // The liquid branch's `Evaporate`. This is where a drained
               // pool cell's `172 -> 211` comes from.
               w->TouchSubstance(i);
               break;
             }
             // Same kernel as the gas branch, at 0.30 instead of 0.99, and reached with no mass
-            // gate in front of it. This is where a pool's draws actually go.
-            const size_t below = i - static_cast<size_t>(pw);
+            // gate in front of it. This is where a pool's draws actually go. Mirrored under
+            // `GravityInverted` like the gas branch.
+            const size_t below = tun.gravity_inverted != 0 ? i + static_cast<size_t>(pw)
+                                                           : i - static_cast<size_t>(pw);
             if (DoDensityDisplacement(w, table, i, below, tun.liquid_displacement_probability,
                                       cells[i].element, tun)) {
               break;
@@ -3117,7 +3479,9 @@ inline void StepPostProcess(World* w, const ElementTable& table, uint16_t rotati
             // hydrostatics (tunable `HydrostaticsEnabled`): nothing is packed past maxMass,
             // so the break law is handed the head instead (`HydroBreakPressure`),
             // and a surface cell holding overfill for a substep is not mistaken for depth.
-            if (tun.hydrostatics_enabled != 0) {
+            // BACKWARDS PHYSICS: `StepHydrostatic` stands down under `GravityInverted`, so its
+            // head is stale and Klei's own break law below runs instead.
+            if (tun.hydrostatics_enabled != 0 && tun.gravity_inverted == 0) {
               const Element& le = table.At(cells[i].element);
               const float p = HydroBreakPressure(i, le.maxMass, tun.standard_gravity,
                                                  tun.liquid_pressure_ratio);
@@ -4063,16 +4427,6 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
         // separate `start` buffer, three neighbours instead of four and a cap this one has
         // never had.
         if (phase != kStateLiquid) continue;
-        // Promotion gate, giving half. A liquid cell that also carries mixture slots is a
-        // real state: a save from an earlier build can hold one in a promoted room's pond cells,
-        // and a ModifyCell can still put liquid on top of
-        // mixture gas. The slots step aside into a gas neighbour of the same room first
-        // (`EvictMixture`); only a cell whose gas has nowhere to go is refused, and it tries
-        // again next substep.
-        if (gas::IsMixtureOwnedCell(*w, rooms, src) &&
-            !gas::EvictMixture(*w, table, rooms, src, rotation)) {
-          continue;
-        }
         const Element& e = table.At(elem);
         // Liquid spends its own mass as it goes: a 500 kg water cell pushing both ways gave
         // 125 kg left and then only 93.75 kg right, which is a quarter of what remained
@@ -4208,7 +4562,9 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
           // go, the transfer is refused, and that costs the source nothing: `give` subtracts
           // only after the mover returns true.
           if (gas::IsMixtureOwnedCell(*w, rooms, dst) &&
-              !gas::EvictMixture(*w, table, rooms, dst, rotation)) {
+              !gas::AdmitLiquid(*w, table, rooms, dst, elem,
+                                (cells[dst].element == elem ? cells[dst].mass : 0.0f) + amount,
+                                rotation)) {
             return false;
           }
           PhaseEntry& d = cells[dst];
@@ -4235,8 +4591,14 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
           // holds NOW. The two are the same number only for a cell that has not already
           // moved this substep, so the pair does not conserve. Charged over both ends.
           const double dst_before = GridCellEnergy(*w, table, dst);
-          AddMassAndUpdateTemperature(&d, amount, start[src].temperature);
+          const double resident_hc = gas::GasHeatCapacity(*w, table, dst);
+          const float resident_t = d.temperature;
+          AddMassAndUpdateTemperature(&d, amount,
+                                      w->GasOccupiedMask(src) ? cells[src].temperature : start[src].temperature);
           w->NoteMoverEnergy(GridCellEnergy(*w, table, dst) - dst_before);
+          gas::SettleResidentGas(*w, table, dst, resident_hc, resident_t);
+          if (w->GasOccupiedMask(src)) gas::WakeMixtureCell(*w, rooms, src);
+          if (w->GasOccupiedMask(dst)) gas::WakeMixtureCell(*w, rooms, dst);
           // The disease half of the same call: the source's START germ type and the share
           // `give` priced, merged into the destination by `Disease::AddDiseaseToCell`.
           if (carry_germs) AddDiseaseToCell(w, *diseases, dst, src_germ_idx, germs);
@@ -4265,7 +4627,8 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
         auto fall_sideways = [&](size_t dst, int slot, float amount) -> bool {
           // A particle falls down in the game, so an element whose gravity is inverted
           // (`kSetInvertedGravityElement`) never takes this branch.
-          if (elem == w->InvertedGravityElement() || amount <= 0.0f || amount > src_mass) {
+          if (tun.gravity_inverted != 0 || elem == w->InvertedGravityElement() ||
+              amount <= 0.0f || amount > src_mass) {
             return false;
           }
           const size_t src_below = src - static_cast<size_t>(pw);
@@ -4374,7 +4737,9 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
           // flow-accumulator (and therefore the flow *texture*) tied to true geometric
           // direction rather than to "gravity", so an inverted element's flow animation still
           // points the way the mass actually moved instead of mislabelling up as down.
-          const bool grav_inverted = elem == w->InvertedGravityElement();
+          // BACKWARDS PHYSICS widens it to every liquid with the tunable `GravityInverted`.
+          const bool grav_inverted =
+              tun.gravity_inverted != 0 || elem == w->InvertedGravityElement();
           const int32_t vy = grav_inverted ? 1 : -1;
           const int fall_slot = grav_inverted ? 3 : 2;
           const int rise_slot = grav_inverted ? 2 : 3;
@@ -4462,17 +4827,20 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
                 // temperature, so the gas rises past the liquid as a vanilla gas does, and
                 // the spawn branch runs as it would over any gas: the falling particle
                 // leaves `src` and does not touch `below`.
-                const bool mixture_below = gas::IsMixtureOwnedCell(*w, rooms, below);
                 if (swap) {
+                  if (!gas::AdmitLiquid(*w, table, rooms, below, cells[src].element,
+                                        cells[src].mass, rotation)) continue;
+                  const double hc_src = gas::GasHeatCapacity(*w, table, src);
+                  const double hc_dst = gas::GasHeatCapacity(*w, table, below);
+                  const float t_src = cells[src].temperature, t_dst = cells[below].temperature;
                   SwapCells(w, src, below);
-                  if (mixture_below) {
-                    gas::SwapMixture(*w, src, below);
-                    gas::WakeMixtureCell(*w, rooms, src);
-                  }
-                  // `UpdateLiquid` announces both ends of the swap, and
-                  // — the same shape as the gas shuffle. The spawn branch
-                  // below announces only the one cell, but under `diffsim` it never empties the cell, so
-                  // there is nothing there to announce.
+                  gas::SettleResidentGas(*w, table, src, hc_src, t_src);
+                  gas::SettleResidentGas(*w, table, below, hc_dst, t_dst);
+                  if (w->GasOccupiedMask(src)) gas::WakeMixtureCell(*w, rooms, src);
+                  if (w->GasOccupiedMask(below)) gas::WakeMixtureCell(*w, rooms, below);
+                  // `UpdateLiquid` announces both ends of the swap, the same shape as the gas
+                  // shuffle. The spawn branch below announces only the one cell, but under
+                  // `diffsim` it never empties the cell, so                  // there is nothing there to announce.
                   w->TouchSubstance(src);
                   w->TouchSubstance(below);
                 } else if (!grav_inverted &&
@@ -4494,6 +4862,9 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
                   const float kept = live_mass - src_mass;
                   if (tun.flow_keep_inflow != 0 && cells[src].element == elem && kept > 0.0f) {
                     const double before = GridCellEnergy(*w, table, src);
+                    // A film's resident gas shares the cell temperature; the closure below is
+                    // the liquid's alone, so the gas's heat is put back after it.
+                    const double resident_hc = gas::GasHeatCapacity(*w, table, src);
                     // The temperature that closes the cell's energy: what it held, less what
                     // the particle carried away at its start temperature, over what stays. One
                     // element, so the heat capacity cancels. A rounding that leaves no sane
@@ -4526,6 +4897,7 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
                     PayExtraGerms(w, src, src_extra, src_extra.count);
                     w->NoteUnstable(src_mass);
                     w->NoteUnstableEnergy(GridCellEnergy(*w, table, src) - before);
+                    gas::SettleResidentGas(*w, table, src, resident_hc, live_t);
                     w->TouchSubstance(src);
                   } else {
                   w->NoteUnstable(cells[src].mass);
@@ -4534,7 +4906,7 @@ inline void StepFlow(World* w, const ElementTable& table, bool first_physics,
                                     ext::kPayloadReleasedFalling);
                   cells[src].element = table.VacuumIndex();
                   cells[src].mass = 0.0f;
-                  cells[src].temperature = 0.0f;
+                  if (!w->GasOccupiedMask(src)) cells[src].temperature = 0.0f;
                   w->MutableDiseaseIdx(src) = 0xFF;
                   w->MutableDisease(src) = SaveDisease{};
                   // ext::kSetMultiDiseasePolicy: the record carries the running count of slot
@@ -4697,7 +5069,10 @@ inline bool DisplaceLiquidDirectional(World* w, const ElementTable& table, uint1
     // what it did on the first attempt, and `sunliquid` said so immediately.
     const MoverCharge mover_charge(w, table, dst, src);
     const float dst_before = cells[dst].mass;
+    const double resident_hc = gas::GasHeatCapacity(*w, table, dst);
+    const float resident_t = cells[dst].temperature;
     AddMassAndUpdateTemperature(&cells[dst], cells[src].mass, cells[src].temperature);
+    gas::SettleResidentGas(*w, table, dst, resident_hc, resident_t);
     // The disease half of the same call: the source's LIVE germ type and count, all of them,
     // merged into the destination before `ClearCell` empties the source.
     if (diseases != nullptr && w->DiseaseActive()) {
@@ -4741,6 +5116,7 @@ inline void StepLiquidDisplacement(World* w, const ElementTable& table, int32_t 
   const int32_t pw = w->PaddedWidth(), ph = w->PaddedHeight();
   const float liquid_share = g_tunables.liquid_pressure_displacement_share;  // THE ONE RULE
   const float germ_share = g_tunables.liquid_displacement_germ_share;
+  const bool gravity_inverted = g_tunables.gravity_inverted != 0;  // BACKWARDS PHYSICS
   std::vector<PhaseEntry>& cells = w->Phases();
   const std::vector<uint8_t>& props = w->Properties();
   std::vector<PhaseEntry>& start = LiquidSweepStart();
@@ -4764,7 +5140,7 @@ inline void StepLiquidDisplacement(World* w, const ElementTable& table, int32_t 
     auto clear_of_mixture = [&](size_t c) {
       if (!gas::IsMixtureOwnedCell(*w, rooms, c)) return true;
       if (!gas::HoldsCondensedMass(*w, table, c)) return false;
-      return gas::EvictMixture(*w, table, rooms, c, rotation);
+      return true;
     };
     if (!clear_of_mixture(src) || !clear_of_mixture(dst) || !clear_of_mixture(other)) {
       return 0.0f;
@@ -4779,20 +5155,34 @@ inline void StepLiquidDisplacement(World* w, const ElementTable& table, int32_t 
     // Klei's order, and it is a float sum so the order is load-bearing: y, x, z, w.
     const float available = start[src].mass - (f[1] + f[0] + f[2] + f[3]);
     if (!(start[other].mass + start[dst].mass < available)) return 0.0f;
+    const float prospective = available * liquid_share;
+    if (w->GasOccupiedMask(dst) && !(gas::GasVolumeForLiquid(table, ec, prospective) > 0.0f)) return 0.0f;
+    if (w->GasOccupiedMask(other) &&
+        !(gas::GasVolumeForLiquid(table, ed, cells[dst].mass +
+            (cells[other].element == ed ? cells[other].mass : 0.0f)) > 0.0f)) return 0.0f;
     if (!DisplaceLiquidDirectional(w, table, rotation, &start, dst, other, rooms, diseases)) {
       return 0.0f;
     }
     const float moved = available * liquid_share;
     PhaseEntry& d = cells[dst];
-    d.mass += moved;
-    d.temperature = start[src].temperature;
-    d.element = ec;
-    w->TouchSubstance(dst);
     PhaseEntry& s = cells[src];
-    // Layer C: `dst`'s own liquid (and payload) went to `other` above; `src` now sends the
-    // share of its liquid that moved, and the same share of its payload.
-    if (s.mass > 0.0f) w->PayloadMove(src, dst, moved >= s.mass ? 1.0f : moved / s.mass);
-    s.mass = s.mass - moved > 0.0f ? s.mass - moved : 0.0f;
+    {
+      // Energy ledger: `dst` takes the share at the source's START temperature while the source
+      // gives it at its live one, so the pair need not conserve; unbooked, it would show
+      // as drift (19 J on one event). Read-only, so vanilla is unchanged.
+      const MoverCharge mover_charge(w, table, dst, src);
+      const double resident_hc = gas::GasHeatCapacity(*w, table, dst);
+      const float resident_t = d.temperature;
+      d.mass += moved;
+      d.temperature = w->GasOccupiedMask(src) ? s.temperature : start[src].temperature;
+      d.element = ec;
+      gas::SettleResidentGas(*w, table, dst, resident_hc, resident_t);
+      w->TouchSubstance(dst);
+      // Layer C: `dst`'s own liquid (and payload) went to `other` above; `src` now sends the
+      // share of its liquid that moved, and the same share of its payload.
+      if (s.mass > 0.0f) w->PayloadMove(src, dst, moved >= s.mass ? 1.0f : moved / s.mass);
+      s.mass = s.mass - moved > 0.0f ? s.mass - moved : 0.0f;
+    }
     w->MarkProjectDirty(src);
     (void)gsrc;
     // The disease slice, the last thing the function does: an eighth of the source's START germ
@@ -4874,7 +5264,20 @@ inline void StepLiquidDisplacement(World* w, const ElementTable& table, int32_t 
           w->AddFlow(left, gsrc - 1, 1, moved);
         }
       }
-      if (start[up].element != ec) {
+      if (gravity_inverted) {
+        // BACKWARDS PHYSICS, `GravityInverted` (tunables.def): the full cell's overflow goes the
+        // way gravity's "up" now points, which is down. The same gate and the same mover; the
+        // flow slots swap so the flow texture keeps pointing the way the mass went. Row 1 has
+        // nothing two rows under it, so it is skipped.
+        const size_t down = c - static_cast<size_t>(pw);
+        if (y >= 2 && start[down].element != ec &&
+            !(table.At(cells[c].element).maxMass > cells[c].mass)) {
+          const size_t other = c - 2 * static_cast<size_t>(pw);
+          const float moved = displace(c, gsrc, ec, down, other);
+          w->AddFlow(c, gsrc, 2, moved);
+          w->AddFlow(down, gsrc - gw, 3, -moved);
+        }
+      } else if (start[up].element != ec) {
         // The gate the horizontal sites do not have: the source must be at least as full as
         // its element's `maxMass`, and this one reads the LIVE element and mass
         // (`updatedCells`), unlike the neighbour test just above it.

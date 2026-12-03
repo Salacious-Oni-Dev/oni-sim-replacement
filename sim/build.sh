@@ -55,9 +55,16 @@ echo "version: $VERSION"
 #                        moves, and diffsim goes from 0 differing lines to a 39.6 K divergence
 #                        and FAILURES. Anyone widening -march must keep this flag.
 #
+#   -std=c++26           Ubuntu 26.10's mingw GCC 16. C++26 for the language and library;
+#                        the goldens are unchanged from a c++17 build of the same source.
+#                        NO -flto: with -flto=auto GCC's IPA split clones
+#                        SIM_ExtTunableDescribe and the clone keeps __declspec(dllexport), so
+#                        the DLL exports `SIM_ExtTunableDescribe.part.0` and
+#                        check-ext-api-header.sh fails (the sim itself is byte-identical).
+#
 # diffsim --scenario all --ticks 50 is byte-identical to the -O2 build these replaced:
 # 0 differing lines, blobs byte identical, crossload accepted both ways.
-x86_64-w64-mingw32-g++ -O3 -march=x86-64-v2 -ffp-contract=off -std=c++17 -shared \
+x86_64-w64-mingw32-g++ -O3 -march=x86-64-v2 -ffp-contract=off -std=c++26 -shared \
   -static-libgcc -static-libstdc++ \
   -Wall -Wextra \
   -DONI_SIM_VERSION_STRING="\"$VERSION\"" \

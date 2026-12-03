@@ -259,9 +259,18 @@ inline constexpr size_t kSaveHeaderSize = 29;
 //        THE RING IS NOT READ: a ring cell edited in the blob kept the value AllocateCells
 //        gave it, which is why the top row came back 9999 kg of Vacuum rather than the
 //        blob's Unobtanium.
-//   v14  the v15 layout. A v14-stamped copy of a v15 blob loads identically to the v15 one
-//        (the five cells that differed were a second load-time transition). Whether a v14
-//        blob's ring is read is NOT measured: the test blob's ring equalled AllocateCells'.
+//   v14  TWO shapes are accepted, told apart by size:
+//        - the REAL v14 (measured on two reference saves: Cantaloupe, build
+//          600112, 1162x196, and slt, build 623711, 910x274, both 29 + 28 B a cell exactly):
+//          the v15 29-byte header (x/y present), cells 16 bytes WITH radiation, disease 8
+//          bytes, then 4 bytes a cell (-1.0 inside, 0.0 on the ring), and NO backwall
+//          section. That is v13's unread slot and missing backwall with v15's header and
+//          cells. A loader that expects the v15 shape refuses a real v14 ("size does not
+//          match w*h for this version") and the game reports "SimDLL found bad data".
+//        - a v15-shaped v14 (36 B a cell): a v14-stamped copy of a v15 blob loads identically
+//          to the v15 one (the five cells that differed were a second load-time transition).
+//          Whether a v14 blob's ring is read was NOT measured on that copy: its ring equalled
+//          AllocateCells'.
 //   v12  accepted by Klei in a layout that is neither of the above; not read here.
 //
 // Nothing ever writes these: a world loaded from one saves back as kSaveVersion, as Klei's does.
@@ -269,6 +278,14 @@ inline constexpr int32_t kSaveVersionKleiNoBackwall = 13;
 inline constexpr size_t kSaveHeaderSizeV13 = 21;
 inline constexpr size_t kSaveCellSizeV13 = 12;
 inline constexpr size_t kSaveUnreadSizeV13 = 4;
+// The real v14 (see above): v15 header and cells, disease, v13's 4-byte unread slot, no backwall.
+inline constexpr int32_t kSaveVersionKleiV14 = 14;
+inline constexpr size_t kSaveUnreadSizeV14 = 4;
+// Klei does NOT read a real v14 blob's border ring, as with v13. Measured with savefmt
+// --load-blob against the game's DLL (build 744825): ring cell 0 of the Cantaloupe blob edited to another element at
+// 123 kg came back as the original {hash 1838482828, 0 K, 9999 kg}; the interior, disease
+// and (Vacuum) backwall re-saved byte-identical to Klei, and 5.0 in every unread slot changed nothing.
+inline constexpr bool kSaveV14RingFromBlob = false;
 inline constexpr int32_t kSaveBackwallVacuumHash = 758759285;
 
 struct SaveBlob {
@@ -524,6 +541,24 @@ inline bool DecodeSaveBlob(const uint8_t* data, size_t size, SaveBlob* out,
   // overflow the size computation below.
   if (static_cast<int64_t>(b.width) * b.height > (1 << 28)) {
     return fail("grid dimensions implausibly large");
+  }
+  if (b.version == kSaveVersionKleiV14 &&
+      size == kSaveHeaderSize +
+                  b.Count() * (sizeof(SaveCell) + sizeof(SaveDisease) + kSaveUnreadSizeV14)) {
+    // The real v14 (kSaveVersionKleiV14). Decoded straight into the current shape and stamped
+    // kSaveVersion, as v13 is; the unread slot is skipped and the backwall loads as Vacuum.
+    const size_t n = b.Count();
+    b.cells.resize(n);
+    b.disease.resize(n);
+    b.backwall.assign(n, SaveBackwall{kSaveBackwallVacuumHash, 0.0f, 0.0f});
+    const uint8_t* p = data + kSaveHeaderSize;
+    memcpy(b.cells.data(), p, n * sizeof(SaveCell));
+    p += n * sizeof(SaveCell);
+    memcpy(b.disease.data(), p, n * sizeof(SaveDisease));
+    b.version = kSaveVersion;
+    b.ring_from_blob = kSaveV14RingFromBlob;
+    *out = std::move(b);
+    return true;
   }
   const size_t fixed = SaveBlobFixedSize(b.version, b.width, b.height);
   if (b.version >= kSaveVersionExtensions) {

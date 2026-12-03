@@ -25,6 +25,7 @@
 
 #include "../../sim/saveblob.h"
 #include "simhost.h"
+#include "klei_path.h"
 
 using namespace simhost;
 using oni_sim::DecodeSaveBlob;
@@ -671,7 +672,7 @@ int RunLoadBlob(const char* dll, const Tables& t, const char* in, const char* re
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
 
-  const char* dll = "SimDLL_orig.dll";
+  const char* dll = KleiSimDllPath();
   const char* corpus = nullptr;
   const char* dump = nullptr;
   const char* load_blob = nullptr;

@@ -35,6 +35,7 @@ struct HydroState {
   // at 0. `pressure` already includes it; this is the term on its own, which effervescence reads
   // (`HydroConfinedSurfacePa`).
   std::vector<float> top_pa;
+  std::vector<float> surf_pa;  // H4: each cell's segment surface gas pressure, gauge (0 if none)
   double census[ext::kHydroCensusFields] = {};
 
   // Scratch, kept here so a pass does not allocate.
@@ -48,9 +49,47 @@ struct HydroState {
     double excess = 0.0;      // kg above rho * 1 m^3 summed over its cells (negative: room)
     double excess_m3 = 0.0;   // the same as volume, each cell's own rho
     double top_pa = 0.0;      // P_c when confined, else 0; what the field is built from
+    double surf_pa = 0.0;     // H4: a FREE top's gas pressure, gauge (0 when confined or off)
+    int32_t pocket = -1;      // H4: the gas pocket over a FREE top, -1 when none or off
   };
   std::vector<int32_t> seg_of;   // padded cell -> segment index, -1 when not in one
   std::vector<Segment> segs;
+  // Phase H4: gas pockets over FREE tops, labelled once per pass (padded cell -> pocket, -1).
+  std::vector<int32_t> pocket_of;
+  std::vector<size_t> pocket_cells_touched;  // cells labelled this pass, to clear them after
+  std::vector<size_t> pocket_queue;
+  std::vector<int32_t> pocket_wait;  // H4: free tops not yet given a pocket (segment indices)
+  // H4 pass 3: per segment, the pocket a shut-in top's liquid opens into through a side opening
+  // (-1: none), valid while vent_known[segment] == vent_pass (one per substep); vent_seen ==
+  // vent_gen marks the segments one walk has visited; vent_queue is the walk's queue.
+  std::vector<uint32_t> vent_seen;
+  std::vector<uint32_t> vent_known;  // == vent_pass: vent_pocket[segment] is this pass's answer
+  std::vector<int32_t> vent_pocket;
+  std::vector<int32_t> vent_queue;
+  uint32_t vent_gen = 0;
+  uint32_t vent_pass = 0;
+  struct Pocket {
+    double pa_sum = 0.0;  // sum of its gas cells' ideal-gas pressures (each n R T / V_cell)
+    double cells = 0.0;   // its gas and vacuum cells, plus the empty part of the tops under it
+    double p_abs = 0.0;   // pa_sum / cells: n R T / V over the whole pocket
+  };
+  std::vector<Pocket> pockets;
+  std::vector<int32_t> pocket_alias;  // pass 4: a sealed pocket -> the vented pocket it joins, -1 none
+  std::vector<int32_t> bubble_from;   // pass 4 joins, in order: the sealed pocket ...
+  std::vector<int32_t> bubble_to;     // ... and the pocket whose gas the pass-4 join moves into it
+  // Pass-4 join: `pocket_cells_touched` bucketed by `pocket_of` (CSR, stable, so each bucket keeps
+  // the touched order). Each join then walks only its two pockets' cells, not every cell flooded.
+  std::vector<int32_t> pocket_cell_start;  // size pockets + 1
+  std::vector<size_t> pocket_cells;        // the touched cells, grouped by pocket
+  std::vector<uint32_t> live_faces;        // H2 apply: faces whose per-round q is not 0
+  std::vector<int32_t> live_rounds;        // ... and each one's body N (rounds)
+  std::vector<double> body_worst;          // H2 apply: per body, the most cells a face moves
+  // Per body during the solve: the FREE segments under one pocket share its gas spring.
+  std::vector<int32_t> grp_of;     // segment -> group in the current body, -1 none
+  std::vector<double> grp_k;       // the storage correction c / (g (g + c n)) of each group
+  std::vector<double> grp_sum;     // scratch: the sum of a vector over a group's members
+  std::vector<int32_t> grp_pocket; // the pocket each group stands for
+  std::vector<int32_t> grp_n;      // its member count
   struct Move {
     uint32_t src;
     uint32_t dst;
@@ -86,6 +125,14 @@ struct HydroState {
   std::vector<uint8_t> fixed;       // segment's pressure is known (siphon floor), not solved
   std::vector<double> x, rhs, res, zz, pp, ap;   // per segment, the conjugate-gradient vectors
   std::vector<double> face_q;       // per face, solved kg this substep, + from a to b
+  // Segment build scratch: the build walks the region row by row, the
+  // grid's own memory order, then sorts the segments back into column order (x, then y0), the
+  // order every later pass and the edge folding rely on.
+  std::vector<Segment> segs_rows;   // segments in the order the row walk opens them
+  std::vector<int32_t> col_open;    // per region column: its open segment in segs_rows, -1 none
+  std::vector<int32_t> col_start;   // counting sort by column, size width + 1
+  std::vector<int32_t> seg_remap;   // segs_rows index -> h.segs index
+  std::vector<double> dg;           // per segment, the CG Jacobi diagonal (fixed for a solve)
 };
 
 inline HydroState& Hydro() {
@@ -100,6 +147,7 @@ inline void ResetHydroState() {
   h.surface.clear();
   h.confined.clear();
   h.top_pa.clear();
+  h.surf_pa.clear();
   for (double& d : h.census) d = 0.0;
 }
 
@@ -117,7 +165,10 @@ inline void ResetHydroState() {
 inline float HydroBreakPressure(size_t cell, float max_mass, float gravity, float ratio) {
   const HydroState& h = Hydro();
   if (cell >= h.pressure.size() || !(max_mass > 0.0f) || !(gravity > 0.0f)) return 1.0f;
-  const double depth = static_cast<double>(h.pressure[cell]) /
+  // The liquid's own head only: with H4 the field also carries the gas pressure on the
+  // surface, and the break law is vanilla's depth law, calibrated on liquid depth.
+  const double surf = cell < h.surf_pa.size() ? static_cast<double>(h.surf_pa[cell]) : 0.0;
+  const double depth = (static_cast<double>(h.pressure[cell]) - surf) /
                        (static_cast<double>(max_mass) * static_cast<double>(gravity));
   if (!(depth > 1.0)) return 1.0f;
   // Capped so a sealed body under the bulk modulus (phase H2; megapascals for a kilogram) hands

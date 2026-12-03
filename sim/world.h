@@ -289,6 +289,18 @@ class ElementTable {
                                                      /*arity=*/1, /*first_party=*/true, &error);
     oxidiser_attr_ = attributes_.Register(ext::kAttrOxidiser, ext::kExtF32,
                                           /*arity=*/1, /*first_party=*/true, &error);
+    // Chemistry, AFTER the K1 three so every index above is unchanged. Read by `ChemApply`
+    // (sim/chemistry.h); unseeded, so a sim nobody has described has no species and every
+    // reaction row is refused when applied rather than run against a zero it was never told.
+    chem_formation_enthalpy_attr_ = attributes_.Register(
+        ext::kAttrChemFormationEnthalpy, ext::kExtF32, /*arity=*/1, /*first_party=*/true, &error);
+    chem_acid_base_attr_ = attributes_.Register(ext::kAttrChemAcidBase, ext::kExtF32,
+                                                ext::kChemAcidBaseArity, /*first_party=*/true,
+                                                &error);
+    // Chemistry solvent, AFTER the two above. Nonzero = a liquid that solutes may be dissolved in;
+    // unseeded, so nothing is a solvent until the managed side says so (MILESTONE-2 §2).
+    chem_solvent_attr_ = attributes_.Register(ext::kAttrChemSolvent, ext::kExtF32, /*arity=*/1,
+                                              /*first_party=*/true, &error);
     SeedDefaultMolecularMasses();
   }
 
@@ -384,7 +396,7 @@ class ElementTable {
   // Everything else in that file is already right for the molecule it names -- CarbonDioxide
   // 44.01, Methane 16.044, Steam 18.01528, Propane 44.1, Helium 4, and the metal vapours,
   // which really are monatomic. Deliberately NOT corrected: SulfurGas (32) and PhosphorusGas
-  // (30.973762). Real sulfur and phosphorus vapour are S8/S2 and P4 depending on temperature,
+  // (30.973762). Real sulfur vapour is octatomic or diatomic and phosphorus vapour tetratomic,
   // so there is no single right answer to substitute, and inventing one would be a guess.
   //
   // The consequence, found live: every gas pressure this project reported for a diatomic was
@@ -504,6 +516,27 @@ class ElementTable {
     return a != nullptr && !a->keys.empty();
   }
   int32_t LatentFusionAttribute() const { return latent_fusion_attr_; }
+  int32_t ChemFormationEnthalpyAttribute() const { return chem_formation_enthalpy_attr_; }
+  int32_t ChemAcidBaseAttribute() const { return chem_acid_base_attr_; }
+  // `chem.formation_enthalpy` of the element with SimHashes id `id_hash`, J/kg, into `out`;
+  // false when it has none. Keyed by hash, not index, because a reaction row is.
+  bool FormationEnthalpyOf(int32_t id_hash, float* out) const {
+    return attributes_.ReadF32(chem_formation_enthalpy_attr_, id_hash, out);
+  }
+  int32_t ChemSolventAttribute() const { return chem_solvent_attr_; }
+  // Whether element-table index `idx` is a LIQUID flagged `chem.solvent`. A binary search
+  // through the attribute's keys; callers ask only for cells that hold solute.
+  bool IsSolvent(uint16_t idx) const {
+    if (idx >= Count()) return false;
+    const Element& e = elements_[idx];
+    if ((e.state & kStateMask) != kStateLiquid) return false;
+    float v = 0.0f;
+    return attributes_.ReadF32(chem_solvent_attr_, e.id, &v) && v != 0.0f;
+  }
+  bool AnySolvent() const {
+    const ext::ElementAttributeRegistry::Attribute* a = attributes_.At(chem_solvent_attr_);
+    return a != nullptr && !a->keys.empty();
+  }
 
   // O(1), and the reason `StepStateChange` is not measurably slower than it was.
   //
@@ -632,6 +665,9 @@ class ElementTable {
   int32_t autoignition_k_attr_ = -1;       // combustion
   int32_t autoignition_min_kg_attr_ = -1;  // combustion
   int32_t oxidiser_attr_ = -1;             // combustion
+  int32_t chem_formation_enthalpy_attr_ = -1;  // chemistry: reaction energy
+  int32_t chem_acid_base_attr_ = -1;           // chemistry: reaction energy
+  int32_t chem_solvent_attr_ = -1;             // chemistry: solutes
   uint32_t generation_ = 0;
 };
 
@@ -1045,6 +1081,16 @@ class World {
       ext_cells_.SetSettle(particulate_prop_, ext::kParticulateDust,
                            ext::kParticulateDefaultHalfLifeDust, m, deposit_prop_);
     }
+    // Chemistry: solutes, AFTER the particulate so every blob order above is unchanged.
+    // Carried by liquid and mixing at the house share from the start, as dissolved gas is; the
+    // lane -> species binding is `kSetSoluteLane`'s, re-pushed every load.
+    solute_mass_prop_ = ext_cells_.Register(ext::kSoluteMassProperty, ext::kExtF32, ext::kSaved,
+                                            ext::kSoluteLanes, 0u, /*first_party=*/true,
+                                            &ext_registration_error_);
+    if (solute_mass_prop_ >= 0) {
+      ext_cells_.SetFollowsLiquidMass(solute_mass_prop_, true);
+      ext_cells_.SetMixShare(solute_mass_prop_, ext::kPayloadMixingDefaultShare);
+    }
   }
 
   // Empty unless a first-party registration above was refused. See the constructor.
@@ -1114,6 +1160,7 @@ class World {
     gas_mass_data_ = ext_cells_.MutableF32(gas_mass_prop_);
     room_promoted_data_ = ext_cells_.MutableU8(room_promoted_prop_);
     dissolved_mass_data_ = ext_cells_.MutableF32(dissolved_mass_prop_);
+    solute_mass_data_ = ext_cells_.MutableF32(solute_mass_prop_);
     RefreshLiquidPayload();
     payload_released_.clear();
     payload_consumed_.clear();
@@ -1142,6 +1189,8 @@ class World {
     project_dirty_all_ = true;
     ledger_ = Ledger{};
     energy_ledger_ = EnergyLedger{};
+    film_evaporation_ = FilmEvaporation{};
+    for (double& kg : film_refused_kg_) kg = 0.0;
     allocated_ = true;
   }
 
@@ -2201,6 +2250,50 @@ class World {
   int32_t OdourProperty() const { return odour_prop_; }
   int32_t ParticulateProperty() const { return particulate_prop_; }
   int32_t DepositProperty() const { return deposit_prop_; }
+  int32_t SoluteMassProperty() const { return solute_mass_prop_; }
+  float* SoluteMassData() { return solute_mass_data_; }
+  // Whether `chem.solute_mass` can hold anything at all -- the cheap whole-pass gate.
+  bool SoluteMaybeNonzero() const {
+    if (solute_mass_prop_ < 0 || solute_mass_data_ == nullptr) return false;
+    const ext::CellPropertyRegistry::Property* p = ext_cells_.At(solute_mass_prop_);
+    return p != nullptr && p->maybe_nonzero;
+  }
+  void NoteSoluteNonzero() { ext_cells_.NoteNonzero(solute_mass_prop_); }
+  // Chemistry: one lane of `chem.solute_mass` as `kSetSoluteLane` bound it.
+  struct SoluteLane {
+    bool bound = false;
+    int32_t species_hash = 0;
+    float solubility293 = 0.0f;  // kg per kg solvent at 293.15 K; +inf never precipitates
+    float slope_per_k = 0.0f;
+    float hf_aq_j_per_kg = 0.0f;  // aqueous formation enthalpy
+    // kg per kg of solvent at `t`, clamped at 0.
+    float SolubilityAt(float t) const {
+      const float v = solubility293 + slope_per_k * (t - 293.15f);
+      return v > 0.0f ? v : 0.0f;
+    }
+  };
+  // `kSetSoluteLane`'s table: content data, never saved, re-pushed after every load.
+  const SoluteLane& SoluteLaneAt(int32_t lane) const { return solute_lanes_[lane]; }
+  SoluteLane& MutableSoluteLane(int32_t lane) { return solute_lanes_[lane]; }
+  // The lane `species_hash` is bound to, or -1.
+  int32_t SoluteLaneOf(int32_t species_hash) const {
+    for (int32_t i = 0; i < ext::kSoluteLanes; ++i) {
+      if (solute_lanes_[i].bound && solute_lanes_[i].species_hash == species_hash) return i;
+    }
+    return -1;
+  }
+  // A refused `chem.solute_mass` add (no solvent in the cell): the kg never entered the grid,
+  // so it is handed back on the payload stream rather than deleted (`kPayloadReleasedNoSolvent`).
+  void SoluteNoSolvent(size_t cell, int32_t lane, float kg, float temperature_k) {
+    ext::LiquidPayloadReleased r{};
+    r.cell = static_cast<int32_t>(GameIndex(cell));
+    r.propertyIdx = solute_mass_prop_;
+    r.component = lane;
+    r.amount = kg;
+    r.temperatureK = temperature_k;
+    r.reason = ext::kPayloadReleasedNoSolvent;
+    payload_released_.push_back(r);
+  }
   float* DissolvedMassData() { return dissolved_mass_data_; }
   // The read-only half, for the liquid property texture. `FillPropertyTextures` is handed a
   // `const World&` on purpose -- it is a renderer and must not be able to move a gram -- so it
@@ -2506,6 +2599,33 @@ class World {
     // Gas taken from the MIXTURE layer is not charged, for the reason `consumed` gives: field 0
     // cannot see that container either.
     double dissolved_surface = 0;
+    // Chemistry (`kPhaseChemistry`): the grid mass the cell pass moved across the
+    // boundary of `chem.solute_mass`, which `TotalGridMass` does not walk -- a liquid or gas
+    // dissolving into a lane (negative), solvent born from lanes (positive). A precipitate goes
+    // from a lane to debris without touching the grid, so it is in no bucket. Signed like
+    // `modified`. SIM_DebugLedger field 18.
+    double chem_grid = 0;
+    // Boundary sub-accounts: mass the
+    // boundary REFUSED or DESTROYED, made countable. Every one of these is Klei's behaviour and is
+    // left exactly as it is; only the books change. They are SUB-ACCOUNTS and in no sum: the grid
+    // never held the refused mass, and the destroyed and silent amounts are already inside
+    // `modified` and `dug`. What they answer is the managed side's question -- "the caller handed the
+    // sim N kg, where did it go?" -- which field 0 and the flow buckets cannot.
+    //
+    // `MassEmission` refused (ApplyMassEmission): the cell was not a valid game cell, or a different
+    // element stood in it and nothing could be displaced. Nothing is written; the caller already
+    // took the mass from its source. SIM_DebugLedger field 19.
+    double emit_refused = 0;
+    // The subset of `emit_refused` sent with callbackIdx == -1, so nobody was ever told
+    // (0.18302 kg of Mod 3 ExteriorDoorAir CO2 in one measured ledger run). Field 20.
+    double emit_refused_silent = 0;
+    // `AddIntoBlockedCell` (cellmod.h), the tail AddGas and AddLiquid fall into when nothing can
+    // move: offered minus landed, 2 * min(incoming, resident) -- the incoming matter that never
+    // arrived plus the resident matter it destroyed. Already inside `modified`. Field 21.
+    double blocked_destroyed = 0;
+    // `ApplyDig` with skipEvent (Door.SetSimState opening an airlock): charged to `dug` like any
+    // dig, but no digInfo is sent, so no entity ever receives the mass. Field 22.
+    double dug_silent = 0;
   };
 
   // ------------------------------------------------------------------ the energy ledger
@@ -2661,6 +2781,23 @@ class World {
     double oniz_unlanded_clamp = 0;
     double oniz_handed = 0;
     double oniz_carried = 0;
+    // Chemistry (`kPhaseChemistry`), fields 45 and 46. `chem_reaction_heat` is
+    // the chemical energy a reaction released into the four containers (signed: an endothermic
+    // row takes it out): what its payment landed, in the reacting cell or a gas neighbour, plus
+    // the m*c*T of every product born less that of every reactant removed. The payment's share
+    // still held in a carry is in field 40's stock until it lands, and booked here when it does,
+    // as the message's. An INFLOW: energy the grid's m*c*T did not hold. `chem_precipitate` is
+    // the m*c*T a precipitate took out of the grid as debris (the StateChangeOre path), an
+    // outflow with a receiver, as transition_ore. One pass changes the grid by 45 - 46.
+    double chem_reaction_heat = 0;
+    double chem_precipitate = 0;
+    // What a `ModifyBuildingEnergy` asked for and did NOT land: ApplyBuildingEnergy clamps the
+    // result into its bounds and refuses one outside 0..max. The counterpart of
+    // cell_energy_refused and chunk_energy_refused, and like them NOT part of the conserved
+    // sum: it is the discrepancy made countable. The conduit exchange books its contents side
+    // in full (conduit_contents) and pays the building by this message, so a clamped payment
+    // here is energy the contents gave up and nothing received.
+    double building_energy_refused = 0;
     // `MassConsumption` and the native element consumers (emitters.h's RemoveMassFromCell):
     // matter, and the heat in it, taken out of a grid cell and handed to a building. A real
     // boundary crossing with a receiver on the other side, not a deletion -- the callback
@@ -2850,6 +2987,18 @@ class World {
     // suspect -- with no instrument able to say whether the sim and the game agreed about
     // how much time had passed. Now there is one.
     double sim_seconds = 0;
+    // Boundary sub-accounts, the energy half of the mass sub-accounts above.
+    //
+    // `ApplyDig`: the dug cell's m*c*T leaving the grid. Uncharged, every
+    // dig would read as energy drift (-16,060,212 kJ in one measured ledger run against the
+    // -16,060,358 kJ the dig records carried). A REAL boundary crossing, signed as the grid sees
+    // it (negative), so ADDED to the conserved sum like `cleared`. SIM_DebugEnergyLedger field 49.
+    double dug = 0;
+    // m*c*T of `emit_refused`'s mass at the message's temperature. In no sum. Field 50.
+    double emit_refused = 0;
+    // m*c*T of `blocked_destroyed`'s two halves, each at its own element and temperature. In no
+    // sum: the grid side is already inside `cell_modified` when the expensive half is on. Field 51.
+    double blocked_destroyed = 0;
   };
 
   void NoteBuildingOperating(double kilojoules) const {
@@ -2863,6 +3012,9 @@ class World {
   }
   void NoteBuildingEnergyMsg(double kilojoules) const {
     energy_ledger_.building_energy_msg += kilojoules;
+  }
+  void NoteBuildingEnergyRefused(double kilojoules) const {
+    energy_ledger_.building_energy_refused += kilojoules;
   }
   void NoteBuildingWasteHeat(double kilojoules) const {
     energy_ledger_.building_waste_heat += kilojoules;
@@ -2879,6 +3031,12 @@ class World {
   }
   void NoteOnizHanded(double kilojoules) const { energy_ledger_.oniz_handed += kilojoules; }
   void NoteOnizCarried(double kilojoules) const { energy_ledger_.oniz_carried += kilojoules; }
+  void NoteChemReactionHeat(double kilojoules) const {
+    energy_ledger_.chem_reaction_heat += kilojoules;
+  }
+  void NoteChemPrecipitate(double kilojoules) const {
+    energy_ledger_.chem_precipitate += kilojoules;
+  }
   // The per-cell remainder behind the `CellEnergyCarry` tunable (tunables.def). Allocated on the
   // first carrying payment rather than with the world, so a world that never turns the row on
   // holds nothing. Saved (saveblob.h, kSaveVersionCellEnergyCarry): since the
@@ -2991,13 +3149,65 @@ class World {
   void NoteModified(float kg) const { ledger_.modified += kg; }
   void NoteAtmosphereBoundary(double kg) const { ledger_.atmosphere_boundary += kg; }
   void NoteDissolvedSurface(double kg) const { ledger_.dissolved_surface += kg; }
+  void NoteChemGrid(double kg) const { ledger_.chem_grid += kg; }
   void NoteConsumed(float kg) const { ledger_.consumed += kg; }
   void NoteDug(float kg) const { ledger_.dug += kg; }
+  // Boundary sub-accounts: see the sub-account notes in `Ledger` and `EnergyLedger`.
+  void NoteEmitRefused(float kg, double kilojoules, bool silent) const {
+    ledger_.emit_refused += kg;
+    if (silent) ledger_.emit_refused_silent += kg;
+    energy_ledger_.emit_refused += kilojoules;
+  }
+  void NoteBlockedDestroyed(double kg, double kilojoules) const {
+    ledger_.blocked_destroyed += kg;
+    energy_ledger_.blocked_destroyed += kilojoules;
+  }
+  void NoteDugSilent(float kg) const { ledger_.dug_silent += kg; }
+  void NoteDugEnergy(double kilojoules) const { energy_ledger_.dug += kilojoules; }
   void NoteOre(float kg) const { ledger_.ore += kg; }
   void NoteUnstable(float kg) const { ledger_.unstable += kg; }
   void NoteSublimated(float kg) const { ledger_.sublimated += kg; }
   void NoteWisp(float kg) const { ledger_.wisp += kg; }
   void NoteThinLiquid(float kg) const { ledger_.thin_liquid += kg; }
+  // LIQUID LAYER, the thin film: what the thin-liquid clear
+  // moved into a mixture-owned cell's own slots instead of deleting. The film still leaves the
+  // vanilla grid, so `thin_liquid` above and its energy row book all of it as before; these four
+  // are the mixture side of the same move, read by `SIM_DebugMixturePhaseCensus`. Kilograms and
+  // kilojoules, cumulative since the world was allocated.
+  struct FilmEvaporation {
+    double kg = 0.0;         // film mass that became vapour in the cell's mixture
+    double liquid_kj = 0.0;  // that mass's m*c*T as liquid, which left the vanilla grid
+    double vapour_kj = 0.0;  // its m*c*T as gas, which entered the mixture
+    double latent_kj = 0.0;  // latent heat taken out of the cell's shared temperature
+  };
+  void NoteFilmEvaporated(double kg, double liquid_kj, double vapour_kj,
+                          double latent_kj) const {
+    film_evaporation_.kg += kg;
+    film_evaporation_.liquid_kj += liquid_kj;
+    film_evaporation_.vapour_kj += vapour_kj;
+    film_evaporation_.latent_kj += latent_kj;
+  }
+  const FilmEvaporation& FilmEvaporationBooks() const { return film_evaporation_; }
+  // WHY A FILM DID NOT EVAPORATE: the kilograms of thin film the clear deleted,
+  // by the gate that stopped `EvaporateThinFilm` (physics.h), in the order the gates are met.
+  // Every cleared film is in exactly one of these or in `FilmEvaporation::kg`, so they sum to
+  // the ledger's `thin_liquid`. Counters only: nothing in the sim reads them.
+  enum FilmGate : int32_t {
+    kFilmGateNoSlots = 0,     // the cell holds no mixture gas (every vanilla cell lands here)
+    kFilmGateNoRooms,         // the pass was run without a room graph
+    kFilmGateNotOwned,        // slots are occupied but the cell is not mixture-owned
+    kFilmGateNoFamily,        // no vapour, no closed family, no curve, or no temperature/volume
+    kFilmGateSlotsFull,       // eight slots hold other species
+    kFilmGateAtOrBelowSat,    // the cell is not above the saturation temperature of its vapour
+    kFilmGateSaturated,       // no room under the saturation pressure at the cell's temperature
+    kFilmGateNoHeat,          // the cell's heat above saturation affords none of it
+    kFilmGateRemainder,       // the part left over after a partial evaporation
+    kFilmGateCount
+  };
+  void NoteFilmRefused(FilmGate gate, double kg) const { film_refused_kg_[gate] += kg; }
+  double FilmRefusedKg(int32_t gate) const {
+    return gate >= 0 && gate < kFilmGateCount ? film_refused_kg_[gate] : 0.0;
+  }
   void NoteCleared(float kg) const { ledger_.cleared += kg; }
   void NoteComponentConsumed(float kg) const { ledger_.component_consumed += kg; }
   void NoteComponentEmitted(float kg) const { ledger_.component_emitted += kg; }
@@ -4464,11 +4674,15 @@ class World {
   // Layer C. See the "liquid payload" block above.
   int32_t dissolved_mass_prop_ = -1;
   float* dissolved_mass_data_ = nullptr;
+  float* solute_mass_data_ = nullptr;  // chemistry: solutes
+  SoluteLane solute_lanes_[ext::kSoluteLanes];
   // Odour. See the "gas payload" block above.
   int32_t odour_prop_ = -1;
   // Smoke. See the constructor.
   int32_t particulate_prop_ = -1;
   int32_t deposit_prop_ = -1;
+  // Chemistry solutes. See the constructor.
+  int32_t solute_mass_prop_ = -1;
   DissolvedTint dissolved_tint_;
   Effervescence effervescence_;
   std::vector<PayloadProperty> payload_props_;
@@ -4549,6 +4763,8 @@ class World {
   // baseline total the buckets are subtracted from.
   mutable Ledger ledger_;
   mutable EnergyLedger energy_ledger_;
+  mutable FilmEvaporation film_evaporation_;
+  mutable double film_refused_kg_[kFilmGateCount] = {};
   std::vector<double> cell_energy_carry_;
   double cell_energy_carry_held_ = 0.0;
   // Not cleared by Allocate(): the flag is a property of how this process was launched, not

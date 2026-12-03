@@ -954,6 +954,19 @@ enum ParticulateLane : int32_t {
   kParticulateSpare = 3,  // reserved; no default rate
 };
 
+// Chemistry, solutes: a
+// SOLUTE dissolved in a cell's solvent liquid (acid, base, salt), in kg, one component per lane.
+// The lane -> species binding is content data pushed by `kSetSoluteLane` after every load; the
+// lane numbers are what a save stores. Registered `kSaved` and flagged
+// `kTransportFollowsLiquidMass` by `World` itself, AFTER the particulate so every earlier blob
+// order is unchanged, mixing at the house share; all zero in a world with no chemistry, so such
+// a world's blob is unchanged (the extension section is named records: no save-blob version).
+// Kept apart from `sim.dissolved_mass` so effervescence never acts on an acid.
+//
+// THE ARITY IS FIXED AT EIGHT AND CHANGING IT IS A MAJOR BUMP: a save stores lanes by number.
+constexpr char kSoluteMassProperty[] = "chem.solute_mass";  // f32, arity kSoluteLanes
+constexpr int32_t kSoluteLanes = 8;
+
 // ---------------------------------------------------------------------------------------
 // kSetExtCellState -- the SEVENTH checkpoint component: the per-cell extension properties a
 // save blob does not carry.
@@ -1363,6 +1376,8 @@ enum ExtRefusalReason : int32_t {
   kExtRefusalWorldLoaded = 6,
   kExtRefusalReservedBits = 7,
   kExtRefusalCrossField = 8,
+  // kSetVanillaLock: a custom write while multiplayer holds the vanilla lock.
+  kExtRefusalVanillaLock = 9,
 };
 
 #pragma pack(push, 4)
@@ -1907,6 +1922,12 @@ enum LiquidPayloadReleaseReason : int32_t {
   // the grid; the managed side must not put anything anywhere. A record nobody hears lands on
   // the property's unreported total like any other, so that total is net too.
   kPayloadAbsorbedSurface = 11,
+  // Chemistry, solutes: NOT a release from the grid. A `kAddCellPropertyAmount` of
+  // `chem.solute_mass` was refused because the cell holds no solvent liquid (`kSetSoluteLane`'s
+  // `chem.solvent` flag), and the kg it carried, which never entered the cell, is handed back here
+  // so it is not deleted. `amount` is positive, `temperatureK` the cell's. The managed side owns
+  // all of it and must NOT add it back to the same cell (it would be refused again, every tick).
+  kPayloadReleasedNoSolvent = 12,
 };
 
 #pragma pack(push, 4)
@@ -2703,6 +2724,271 @@ struct PromoteRoomAbsorbMessage {
 static_assert(sizeof(PromoteRoomAbsorbMessage) == 4, "PromoteRoomAbsorbMessage layout drift");
 
 // ---------------------------------------------------------------------------------------
+// kSetDeterministicCadence -- THE LOCKSTEP FRAME CADENCE (multiplayer).
+//
+// The cadence switch takes the next contiguous id after kPromoteRoomAbsorb, "ONI\". The managed
+// side detects this DLL by its `SIM_ExtStateDigest` export.
+//
+// The game calls `UnsafeSim200ms` on EVERY render frame: with dt 0.2 on the frame a 200 ms tick
+// falls due and with dt 0 on all the others (`Game.SimEveryTick`). Each call is a
+// `NewGameFrame` + `PrepareGameData` pair, and each pair runs a sim frame, so how many dt-0
+// frames sit between two real ones is set by the frame rate. The driver's mptest shows what that
+// changes: on the threaded path the sim's STATE after N real frames does not depend on the
+// dt-0 frames between them, but what the GAME sees and when does -- every dt-0 frame hands
+// back a frame with `numFramesProcessed` 1 and that frame's events, so callbacks, cell-change
+// events, `UpdateCellInfo` and the nav-grid rebuild reach managed code at frame-rate-dependent
+// points, and so do changes to Grid's arrays. Managed code reacting to those diverges across
+// peers. A dt-0 frame also promotes world offsets and rotates in the visibility mask the next
+// physics frame reads, both of which can move sim state.
+//
+// With the mode on:
+//
+//   C1  A `PrepareGameData` whose preceding `NewGameFrame` carried dt <= 0 runs NO frame. It
+//       drains nothing (queued messages wait for the next real frame), ignores the visibility
+//       payload, and returns a republish of the current grid with every Klei event list empty
+//       and `numFramesProcessed` 0 (so the game skips `UpdateCellInfo`, and chunk `deltaKJ` and
+//       emitter reports read zero rather than repeating). EXT EVENT STREAMS: each subscribed
+//       stream is published with no records, and the records collected since the last real
+//       frame (refusals emitted on the immediate path, for one) are KEPT for that next real
+//       frame rather than handed over here, which is the only point whose position does not
+//       depend on the frame rate. No `sim_digest.log` line.
+//
+//   C2  A `PrepareGameData` with dt > 0 runs its frame SYNCHRONOUSLY and returns that frame:
+//       release conduit handles, kick the worker and wait for it (the frame runs on the sim
+//       worker thread, as every uncadenced frame does), copy the visibility
+//       payload, then rotate `queue` into `active`. Nothing is left in flight, so there is no
+//       hand-off to race. Message latency is unchanged (a message sent during tick N lands on
+//       frame N + 1). Not on the calling thread: the physics' `thread_local` scratch filled on
+//       the game thread crashes the process at DLL detach (libstdc++'s thread-exit list), and
+//       one thread keeps one floating-point environment for every frame.
+//
+//   Both publish the frame they return as the game's frame (`game_frame`), so the conduit
+//   CONVECTION policy and every query that reads the held frame see the one the game holds.
+//
+//   WHEN TO SEND IT: after a Start, a Load or an AllocateCells and before the first
+//   `PrepareGameData` that follows (or at any time under `sim_nothread.on`). After that first
+//   call the pipeline holds a computed frame the game has not seen, and switching would either
+//   drop that frame's events or swallow the current tick's frame to deliver it, depending on
+//   whether the next call has dt 0. So a switch-on with a frame in flight is REFUSED and
+//   reported, and the mode stays off. Switching off is accepted at any time; the next
+//   `PrepareGameData` re-primes the pipeline the way the first one after a Load does. The mode
+//   survives a Load; `SIM_Initialize` starts with it off.
+//
+// IMMEDIATE, not queued: it changes how `PrepareGameData` behaves, which a queued message would
+// only learn a frame late. `enabled` must be 0 or 1 and `reserved` must be 0; anything else, or
+// a short payload, is reported and changes nothing. CHECKPOINT class: it extends no phase's
+// behaviour, it pins when the game observes the sim, which is what replay and lockstep need.
+constexpr int32_t kSetDeterministicCadence = 0x4F4E495C;  // "ONI\" (follows "ONI[", above)
+
+#pragma pack(push, 4)
+struct SetDeterministicCadenceMessage {
+  int32_t enabled;   // 1: cadence mode on; 0: vanilla
+  int32_t reserved;  // must be 0
+};
+#pragma pack(pop)
+static_assert(sizeof(SetDeterministicCadenceMessage) == 8,
+              "SetDeterministicCadenceMessage layout drift");
+
+// uint64_t SIM_ExtStateDigest(void);
+//
+// The lockstep state hash. FNV-1a over, in order: the published element, mass, temperature, radiation, disease index and
+// disease count arrays (game cells only); the random stream's state; every registered per-cell
+// extension property in `SIM_DebugExtCellStateAll`'s format (the gas mixture is in there, so a
+// mixture desync moves it); the component registries in `SIM_DebugRegistryState`'s format; and
+// the visibility buffers in `SIM_DebugVisibilityState`'s. Takes the worker barrier. 0 with no
+// world. Peers call it every N turns and compare; it is not meant for every frame.
+
+// ---------------------------------------------------------------------------------------
+// kSetVanillaLock -- MULTIPLAYER RUNS VANILLA.
+//
+// A multiplayer session on this DLL runs vanilla behaviour only, until every vanilla feature is
+// handled in multiplayer without desync; custom features then come back one at a time. This is
+// the native half of that design, at the one point every custom write passes through, so no list
+// of mods or framework surfaces has to be kept complete.
+//
+// With `enabled` 1:
+//
+//   V1  THE TABLE. The live tunable table is saved and replaced by the VANILLA PROFILE: every row
+//       at its stock value (`tunables.def` as written, Klei's for every KLEI row -- not the
+//       build's ONI_TUNABLES_CFG override), and every OURS row that switches a custom pass on
+//       set to its off value: FlowKeepInflow, MixtureCondensation, MixtureConduction,
+//       HydrostaticsEnabled, GasThermalModel and CellEnergyCarry 0, RoomStirRate 0.0,
+//       RoomMixingEveryNTicks 0. FlowKeepInflow is the one of these that changes a vanilla cell
+//       (Klei's falling-liquid spawn branch, tunables.def); the rest act only on state the
+//       refusals below keep from existing, and are zeroed so the profile does not depend on that.
+//       SubstepSeconds alone keeps its live value: it may change only with no world loaded
+//       (ONI_TUNABLE_FLAG_NO_WORLD), and in a build without an ONI_TUNABLES_CFG override the two
+//       are the same.
+//
+//   V2  THE REFUSALS. Every ext message is refused, on both paths and before it is queued, except
+//       kSetRandomState (the session seed), kSetDeterministicCadence and this one. A refused
+//       message changes nothing; it is recorded on the refusal stream with
+//       kExtRefusalVanillaLock and reported once per id per lock. `kSetTunable` is among the
+//       refused, and returns kExtRefusalVanillaLock as its result, so the table cannot drift
+//       from the profile while locked. The five write exports refuse too and touch nothing:
+//       SIM_ConduitNetworkBind -1, SIM_ConduitNetworkPolicy 0, SIM_ConduitTrappedSet 0,
+//       SIM_ConduitTrappedClear -1, SIM_PromoteRoomWithGas -1. Klei's own messages and every
+//       read pass as before.
+//
+//   V3  THE SAVE. A Load whose blob carries custom state is REJECTED, as a corrupt blob is (the
+//       game turns the null return into a load failure): a gas mixture cell, a promoted room, an
+//       extension property section, a disease slot past Klei's one, or a non-zero cell energy
+//       carry. The element palette is not custom state (it maps the same elements) and passes.
+//
+// With `enabled` 0 the saved table is put back exactly and the refusals stop. Sending the state
+// the lock is already in changes nothing (a second lock does not overwrite the saved table).
+//
+// PROCESS STATE, like the table it guards: it survives SIM_Shutdown, SIM_Initialize and every
+// Load. A session locks at its start and unlocks at its end, and single-player after it gets its
+// own table back. IMMEDIATE, and it returns `int32_t*`: 0 applied, else the refusal reason
+// (`enabled` not 0 or 1, or `reserved` not 0: kExtRefusalReservedBits; short payload:
+// kExtRefusalShortPayload). Needs an initialised sim, as every message does. CHECKPOINT class:
+// it extends nothing, it removes.
+constexpr int32_t kSetVanillaLock = 0x4F4E495D;  // "ONI]" (follows "ONI\", above)
+
+#pragma pack(push, 4)
+struct SetVanillaLockMessage {
+  int32_t enabled;   // 1: vanilla profile + refusals; 0: the saved table back
+  int32_t reserved;  // must be 0
+};
+#pragma pack(pop)
+static_assert(sizeof(SetVanillaLockMessage) == 8, "SetVanillaLockMessage layout drift");
+
+// int32_t SIM_ExtVanillaLock(void);
+//
+// 1 while kSetVanillaLock holds, else 0. No barrier: the flag is written only by the immediate
+// message, on the game thread. The managed manifest reads it beside the tunables hash.
+// kSetChemReaction -- ONE ROW OF THE REACTION TABLE.
+//
+// One reaction table, two executors. This message writes a row; `SIM_ChemApply`
+// (abi/sim_ext_api.h) is the first executor, a pure function a building calls to run a row inside
+// its own `Storage` (the chlor-alkali cell). The second is the native cell pass,
+// `kPhaseChemistry`, which runs rows in world cells (see the kind tail below).
+//
+// A row is reactants and products as kilograms per kilogram of EXTENT, in the sim's own unit:
+// the framework converts from moles with the REAL molecular masses, so a row arrives already
+// mass-balanced or it is refused here (`kChemUnbalanced`, 1e-6 relative). Mass conservation is
+// therefore a property of the table, not of any caller. The heat is not in the row at all: it
+// is the difference of the species' `chem.formation_enthalpy` (Hess), read when the row is
+// applied, so a cycle of two rows A->B->A releases nothing by construction.
+//
+// Immediate, returning an int32 `ChemResult` in static storage, for the registration reason:
+// it is content data pushed at load, one per reaction, and its result is the only place a
+// refusal can be acted on. Not saved; the caller re-pushes every load, like element attributes.
+// `clear != 0` removes the row `reactionId` names (an absent row is not a refusal). A second
+// push of the same id REPLACES the row, never accumulates.
+constexpr int32_t kSetChemReaction = 0x4F4E495E;  // "ONI^" (follows "ONI]", above)
+
+constexpr int32_t kChemMaxTerms = 8;            // reactants + products in one row
+constexpr int32_t kChemMaxReactions = 256;      // rows in the table
+constexpr double kChemBalanceTolerance = 1e-6;  // |kg in - kg out| / kg in
+
+// One term, {SimHashes idHash, kg per kg of extent > 0}. The PUBLISHED definition, aliased
+// rather than copied, so the DLL compiles against the layout a third party binds to.
+using ChemTerm = OniChemReactionTerm;
+#pragma pack(push, 4)
+struct SetChemReactionMessage {
+  int32_t reactionId;     // the caller's hash of the reaction's name; any value
+  int32_t clear;          // non-zero: remove the row, ignore the rest
+  int32_t reactantCount;  // terms[0 .. reactantCount)
+  int32_t productCount;   // terms[reactantCount .. reactantCount + productCount)
+  ChemTerm terms[kChemMaxTerms];
+};
+#pragma pack(pop)
+static_assert(sizeof(ChemTerm) == 8, "ChemTerm layout drift");
+static_assert(sizeof(SetChemReactionMessage) == 80, "SetChemReactionMessage layout drift");
+
+// The result of `kSetChemReaction` and of `SIM_ChemApply`. Wire values: append only.
+enum ChemResult : int32_t {
+  kChemOk = 0,
+  kChemBadPayload = 1,       // short payload, null pointer, or a non-finite / negative argument
+  kChemBadTerms = 2,         // a count out of range, a kg <= 0, or a species twice on one side
+  kChemUnbalanced = 3,       // reactant kg and product kg differ by more than the tolerance
+  kChemTableFull = 4,        // kChemMaxReactions rows already
+  kChemUnknownReaction = 5,  // apply: no row with that id
+  kChemUnknownElement = 6,   // apply: a term's species is not in the element table
+  kChemUnsetEnthalpy = 7,    // apply: a term's species has no `chem.formation_enthalpy`
+  kChemShortInput = 8,       // apply: a reactant is missing from the inputs, or too little of it
+  kChemNoHeatCapacity = 9,   // apply: the products carry no heat capacity
+  kChemEnergyDeficit = 10,   // apply: the products would be at or below 0 K
+  kChemSmallOutput = 11,     // apply: the caller's output array is shorter than the row
+  kChemBadLane = 12,         // kSetSoluteLane: lane out of range, or a negative / non-finite number
+  kChemBadKind = 13,         // a kind tail with an unknown kind, or an Interface row without a rate
+};
+
+// The two first-party chemistry element attributes, f32, unseeded and sparse: an element the
+// managed side never described takes part in no reaction, and the offline suite never pushes
+// one, so every scenario stays byte-identical by construction.
+//   * `chem.formation_enthalpy` -- J per kg of this element in this phase: the standard
+//     enthalpy of formation of whatever the element is (a solution is its solute's share plus
+//     its solvent's). Unset is NOT zero: a row with an unset species is refused when applied.
+//   * `chem.acid_base` -- arity 2. Component 0: equivalents of H+ (positive) or OH- (negative)
+//     per kg; component 1: strength class, 1 strong, 0 weak. Registered for the pH class of a
+//     solution; no native pass reads it yet.
+constexpr char kAttrChemFormationEnthalpy[] = "chem.formation_enthalpy";
+constexpr char kAttrChemAcidBase[] = "chem.acid_base";
+constexpr int32_t kChemAcidBaseArity = 2;
+
+// The solvent element attribute, f32, unseeded: nonzero on a LIQUID that solutes dissolve in
+// (Water, Salt Water, Brine, Polluted Water). Solute added to a cell whose element is
+// not one is refused and handed back (`kPayloadReleasedNoSolvent`), never deleted.
+constexpr char kAttrChemSolvent[] = "chem.solvent";
+
+// ---------------------------------------------------------------------------------------
+// kSetSoluteLane -- BIND ONE LANE OF `chem.solute_mass` TO A SPECIES.
+//
+// The lanes are numbers in the save; which species each number means is content data the managed side
+// pushes after every load, with the two numbers only a lane can carry:
+//   * the solubility, kg of solute per kg of solvent, `solubility293 + slopePerK * (T - 293.15)`,
+//     clamped at 0 (Ca(OH)2's slope is negative). Above it the excess leaves as the species'
+//     SOLID element, as debris in the cell (the StateChangeOre path), if the species is a
+//     registered solid; `+inf` (or a species with no solid element) never precipitates.
+//   * the AQUEOUS formation enthalpy, J per kg. A reaction term whose species is bound to a lane
+//     is priced at this, not at the element's `chem.formation_enthalpy` (the pure phase's): the
+//     difference is the heat of solution, booked when a precipitate leaves a lane, so Hess holds
+//     across every path.
+// The species may be "species-only" (a hash no element carries) when it never precipitates.
+//
+// Immediate, returning an int32 `ChemResult`, for kSetChemReaction's reason. `clear != 0` unbinds
+// the lane (its solute stays in the cells, unbound and inert, until a binding returns). Not saved.
+constexpr int32_t kSetSoluteLane = 0x4F4E495F;  // "ONI_" (follows "ONI^", above)
+#pragma pack(push, 4)
+struct SetSoluteLaneMessage {
+  int32_t lane;                          // 0 .. kSoluteLanes-1
+  int32_t speciesHash;                   // SimHashes id (or a species-only hash)
+  int32_t clear;                         // non-zero: unbind, ignore the rest
+  float solubility293KgPerKg;            // >= 0, or +inf
+  float solubilitySlopePerK;             // finite
+  float aqueousFormationEnthalpyJPerKg;  // finite
+};
+#pragma pack(pop)
+static_assert(sizeof(SetSoluteLaneMessage) == 24, "SetSoluteLaneMessage layout drift");
+
+// What a reaction row IS: an OPTIONAL 8-byte tail after the 80-byte `SetChemReactionMessage`.
+// A caller that sends 80 bytes gets `kChemDirect`, so the 80-byte message keeps its meaning.
+//   * kChemDirect     run only by a caller (`SIM_ChemApply`): a building's own storage.
+//   * kChemInSolution run by `kPhaseChemistry` inside ONE solvent cell: every reactant is a lane
+//                     or the solvent element, and every product is a lane, the solvent element
+//                     (its kg joins the cell) or a solid element (debris in the cell). To
+//                     completion of the limiting reactant.
+//   * kChemInterface  run by `kPhaseChemistry` across a face: reactant 0 is the element of cell A
+//                     (a liquid or a gas; a solid tile is not supported), the rest are lanes
+//                     or the solvent of the face-adjacent solvent cell B, and every product goes
+//                     into B as above. Rate `rateKgPerSecond` of extent per shared face.
+enum ChemReactionKind : int32_t {
+  kChemDirect = 0,
+  kChemInSolution = 1,
+  kChemInterface = 2,
+};
+#pragma pack(push, 4)
+struct SetChemReactionKindTail {
+  int32_t kind;           // ChemReactionKind
+  float rateKgPerSecond;  // kChemInterface: kg of extent per second per shared face, > 0
+};
+#pragma pack(pop)
+static_assert(sizeof(SetChemReactionKindTail) == 8, "SetChemReactionKindTail layout drift");
+
+// ---------------------------------------------------------------------------------------
 // kSetEffervescence -- SUPERSATURATED LIQUID FIZZES.
 //
 // A supersaturated cell nucleates bubbles when c > c_eq * (1 + margin), driven by warming, by
@@ -2915,7 +3201,12 @@ constexpr int32_t kHydroCensusSiphonBreaks = 13;
 constexpr int32_t kHydroCensusSealedBodies = 14;
 constexpr int32_t kHydroCensusMaxConfinedPa = 15;
 constexpr int32_t kHydroCensusApplyRounds = 16;
-constexpr int32_t kHydroCensusFields = 17;
+// Phase H4, gas on liquid surfaces (`HydroGasCoupling` 1). Appended, same min(capacity, fields) rule.
+//   Pockets         gas pockets over free surfaces in the last pass (0 with the coupling off)
+//   PocketCells     gas and vacuum cells those pockets were flooded over in the last pass
+constexpr int32_t kHydroCensusPockets = 17;
+constexpr int32_t kHydroCensusPocketCells = 18;
+constexpr int32_t kHydroCensusFields = 19;
 
 // LIQUID LAYER L1: mixture condensation's census, what
 // `SIM_DebugMixturePhaseCensus` copies. Cumulative since SIM_Initialize; a reader takes deltas.
@@ -2936,7 +3227,39 @@ constexpr int32_t kMixturePhaseCensusCondensedLiquidKJ = 2;
 constexpr int32_t kMixturePhaseCensusLatentKJ = 3;
 constexpr int32_t kMixturePhaseCensusRefusedKg = 4;
 constexpr int32_t kMixturePhaseCensusDrops = 5;
-constexpr int32_t kMixturePhaseCensusFields = 6;
+// THE THIN FILM: what the thin-liquid clear moved
+// into a mixture-owned cell's own slots as vapour instead of deleting. The whole film is still in
+// the mass ledger's `thin_liquid` bucket and its energy row; these are the mixture side.
+//   EvaporatedKg         film mass that became vapour in the cell's mixture
+//   EvaporatedLiquidKJ   that mass's m c T as liquid, at the cell temperature it left the grid
+//   EvaporatedGasKJ      its m c T as gas, at the same temperature, as it entered the mixture
+//   EvaporationLatentKJ  latent heat taken out of the cell's shared temperature (positive)
+constexpr int32_t kMixturePhaseCensusEvaporatedKg = 6;
+constexpr int32_t kMixturePhaseCensusEvaporatedLiquidKJ = 7;
+constexpr int32_t kMixturePhaseCensusEvaporatedGasKJ = 8;
+constexpr int32_t kMixturePhaseCensusEvaporationLatentKJ = 9;
+// WHY A FILM DID NOT EVAPORATE: kilograms of thin film the clear deleted, by the gate
+// that stopped it, in the order the gates are met (World::FilmGate, sim/world.h). With EvaporatedKg
+// they sum to the mass ledger's `thin_liquid`.
+//   FilmNoSlotsKg        the cell held no mixture gas (every vanilla cell)
+//   FilmNoRoomsKg        the pass ran without a room graph
+//   FilmNotOwnedKg       slots occupied, cell not mixture-owned
+//   FilmNoFamilyKg       no vapour, no closed family, no curve, or no temperature/volume
+//   FilmSlotsFullKg      eight slots hold other species
+//   FilmAtOrBelowSatKg   the cell is not above its vapour's saturation temperature
+//   FilmSaturatedKg      no room under the saturation pressure at the cell's temperature
+//   FilmNoHeatKg         the cell's heat above saturation affords none of it
+//   FilmRemainderKg      left over after a partial evaporation
+constexpr int32_t kMixturePhaseCensusFilmNoSlotsKg = 10;
+constexpr int32_t kMixturePhaseCensusFilmNoRoomsKg = 11;
+constexpr int32_t kMixturePhaseCensusFilmNotOwnedKg = 12;
+constexpr int32_t kMixturePhaseCensusFilmNoFamilyKg = 13;
+constexpr int32_t kMixturePhaseCensusFilmSlotsFullKg = 14;
+constexpr int32_t kMixturePhaseCensusFilmAtOrBelowSatKg = 15;
+constexpr int32_t kMixturePhaseCensusFilmSaturatedKg = 16;
+constexpr int32_t kMixturePhaseCensusFilmNoHeatKg = 17;
+constexpr int32_t kMixturePhaseCensusFilmRemainderKg = 18;
+constexpr int32_t kMixturePhaseCensusFields = 19;
 
 // HYDROSTATICS, phase H3: what `SIM_ExtHydroProbe` reports for one game cell, from the last
 // pass that covered it (the same pass `SIM_ExtCopyHydroPressure` copies).
@@ -3313,6 +3636,7 @@ static_assert(sizeof(ExtElementAttributeDesc) == 80, "ExtElementAttributeDesc la
   X(kPhaseZeroMassless,        "ZeroMasslessCells",       kPhaseScopeGridInRegion, kPhaseGateSubstep)  \
   X(kPhaseDiseasePostProcess,  "StepDiseasePostProcess",  kPhaseScopeRegion,       kPhaseGateWorld)    \
   X(kPhaseGasMixing,           "TickRoomPooledMixing",    kPhaseScopeSubstep,      kPhaseGateWorld)    \
+  X(kPhaseChemistry,           "StepChemistry",           kPhaseScopeSubstep,      kPhaseGateWorld)    \
   X(kPhaseEffervescence,       "StepEffervescence",       kPhaseScopeSubstep,      kPhaseGateWorld)    \
   X(kPhaseProject,             "Project",                 kPhaseScopeFrame,        kPhaseGateNone)
 
@@ -3511,25 +3835,34 @@ static_assert(sizeof(ExtPhaseDesc) == 44, "ExtPhaseDesc layout drift");
   X(kModifyMixtureCellEnergy,      "kModifyMixtureCellEnergy",      kModifyMixtureCellEnergy,      \
     kMessageClassOperation,  kDeliveryQueued,    kPhaseDrain)                                 \
   X(kPromoteRoomAbsorb,            "kPromoteRoomAbsorb",            kPromoteRoomAbsorb,            \
-    kMessageClassParameter,  kDeliveryQueued,    kPhaseUnpublished)
+    kMessageClassParameter,  kDeliveryQueued,    kPhaseUnpublished)                           \
+  X(kSetDeterministicCadence,      "kSetDeterministicCadence",      kSetDeterministicCadence,      \
+    kMessageClassCheckpoint, kDeliveryImmediate, kPhaseUnpublished)                           \
+  X(kSetVanillaLock,               "kSetVanillaLock",               kSetVanillaLock,               \
+    kMessageClassCheckpoint, kDeliveryImmediate, kPhaseUnpublished)                           \
+  X(kSetChemReaction,              "kSetChemReaction",              kSetChemReaction,              \
+    kMessageClassParameter,  kDeliveryImmediate, kPhaseUnpublished)                           \
+  X(kSetSoluteLane,                "kSetSoluteLane",                kSetSoluteLane,                \
+    kMessageClassParameter,  kDeliveryImmediate, kPhaseChemistry)
 
 // When the message takes effect, and the only field here a caller's code shape depends on.
 enum ExtMessageDelivery : int32_t {
   // Copied onto the game thread's queue and applied by the NEXT frame's `DrainQueue`. A
   // read-back in the same tick sees the value the message replaced, not the one it sent.
-  // This is the default and 34 of the 43 ids hold it: these messages change the world, and a
+  // This is the default and 34 of the 44 ids hold it: these messages change the world, and a
   // world change that landed mid-frame would be a change the frame the game is currently
   // holding did not contain.
   kDeliveryQueued = 0,
   // Applied inside `SIM_HandleMessage`, on the calling thread, behind `WaitIdle()`, before
-  // the call returns. A read-back in the same tick sees the new value. Nine ids: the THREE
+  // the call returns. A read-back in the same tick sees the new value. Ten ids: the THREE
   // registrations, which HAVE to be (registration closes at the first `SIM_AllocateCells`, so
   // a queued one would drain after the array it wanted to declare had been sized, and each
   // returns the index every later message needs); the two element-attribute writes
   // (`kSetMolecularMass`, `kSetElementAttribute`), which were made immediate after the tick of
   // latency turned out to be a race against exports that take no worker barrier; `kSetTunable`;
   // and the three checkpoint messages `kSetCellRadiation`, `kSetVisibilityState` and
-  // `kSetLoadIsRestore`. Each of the last four has its reason at its own constant.
+  // `kSetLoadIsRestore`; and `kSetDeterministicCadence`, which changes what the next
+  // `PrepareGameData` does. Each of the last five has its reason at its own constant.
   kDeliveryImmediate = 1,
 };
 
@@ -3537,17 +3870,18 @@ enum ExtMessageDelivery : int32_t {
 // alone misleads: only the Parameter and Operation rows extend the simulation's behaviour.
 enum ExtMessageClass : int32_t {
   // Data a named phase reads while stepping -- the shape the extension contract is written
-  // around. 19 of 42.
+  // around. 21 of 44.
   kMessageClassParameter = 0,
-  // An action applied during the drain. Changes the grid once and is not read again. 4 of 42.
+  // An action applied during the drain. Changes the grid once and is not read again. 4 of 44.
   kMessageClassOperation = 1,
   // The extensible-storage plumbing itself: declare an array, write it, open a read window or
-  // an event stream. 9 of 42. These are the mechanism the Parameters are built on rather than
+  // an event stream. 9 of 44. These are the mechanism the Parameters are built on rather than
   // extensions in their own right.
   kMessageClassStore = 2,
   // NOT AN EXTENSION POINT. Restores run state a save blob cannot carry, so that a replayed
-  // run resumes identically. 9 of 42, and with the Stores the reason "40 extension points"
-  // overstates the surface: 22 of the 40 extend behaviour -- see EXTENSION-POINTS.md 6.1,
+  // run resumes identically, or pins when the game observes the sim (the lockstep cadence
+  // switch). 10 of 44, and with the Stores the reason "40 extension points" overstates the
+  // surface: 22 of the 40 extend behaviour -- see EXTENSION-POINTS.md 6.1,
   // which asked for exactly this field rather than another paragraph.
   kMessageClassCheckpoint = 3,
 };
@@ -3572,7 +3906,7 @@ enum ExtMessageIndex : int32_t {
 // a gap would make the range and the row count disagree for a reason that is not drift, and
 // the check would have to be weakened to a `>=` that catches nothing.
 constexpr int32_t kExtMessageIdFirst = kSetCellThermalMassBonus;  // ONI1
-constexpr int32_t kExtMessageIdLast = kPromoteRoomAbsorb;        // ONI[
+constexpr int32_t kExtMessageIdLast = kSetSoluteLane;  // "ONI_" 0x4F4E495F
 // RESERVED IDS: none in this release; the range is contiguous. The term stays, at 0, for an id
 // that is allocated before its message ships. Without it the contiguity rule below could only be
 // met by leaving a message OUT of the list -- and a message with a handler and no row is refused

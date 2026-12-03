@@ -114,7 +114,6 @@ inline void StepMixtureStateChange(World* w, const ElementTable& table, size_t r
   const bool headless = w->Headless();
   const World::PaddedRect& r = w->PaddedRegion(ri);
   const int32_t pw = w->PaddedWidth();
-  const float volume = g_tunables.cell_volume_m3;
   const float gas_r = g_tunables.gas_constant_r;
   const float margin = g_tunables.transition_margin;
   const double substep = g_tunables.substep_seconds;
@@ -129,6 +128,8 @@ inline void StepMixtureStateChange(World* w, const ElementTable& table, size_t r
       float t = w->Phases()[i].temperature;
       if (!(t > 0.0f)) continue;
 
+      const float volume = gas::GasVolume(*w, table, i);
+      if (!(volume > 0.0f)) continue;
       // The ambient the MinLiquidPressure floor reads: every species' moles together.
       const float total_pa =
           gas::PressureFromMoles(gas::CellMoles(*w, table, i), t, volume, gas_r);

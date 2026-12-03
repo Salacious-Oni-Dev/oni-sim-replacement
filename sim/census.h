@@ -84,6 +84,10 @@ enum Slot {
   kBuildingHeat,
   kBuildingToBuilding,
   kVolumeFractions,
+  // Chemistry (sim/chemistry.h, `kPhaseChemistry`). A cell sweep over the WHOLE padded grid,
+  // row by row, once per `ChemPeriodSeconds` rather than once per substep, and only while a cell
+  // row is registered and some solute is nonzero; `changes` is the number of cells that reacted.
+  kChemistry,
   // Layer C3 (sim/effervescence.h). A cell sweep over the WHOLE padded grid, column by column,
   // once per `kSetEffervescence` period rather than once per substep; `changes` is the number of
   // cells that fizzed.
@@ -115,6 +119,7 @@ inline const char* Name(int s) {
     case kBuildingHeat: return "StepBuildingHeatExchange";
     case kBuildingToBuilding: return "StepBuildingToBuilding";
     case kVolumeFractions: return "TickRoomPooledMixing";
+    case kChemistry: return "StepChemistry";
     case kEffervescence: return "StepEffervescence";
     case kProject: return "Project";
     case kTextures: return "FillPropertyTextures";
@@ -145,6 +150,7 @@ inline bool IsCellSweep(int s) {
     case kPostProcess:
     case kDisease:
     case kZeroMassless:
+    case kChemistry:
     case kEffervescence:
     case kProject:
     case kTextures:
@@ -193,6 +199,7 @@ inline Bound SweepBound(int s) {
     case kGasDisplacement:
     case kFlow:
     case kZeroMassless:
+    case kChemistry:
     case kEffervescence:
     case kProject:
     case kTextures:

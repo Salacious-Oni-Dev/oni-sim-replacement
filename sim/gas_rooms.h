@@ -97,6 +97,15 @@ struct RoomGraph {
   std::vector<int32_t> room_cells;           // grouped by room, contiguous
   std::vector<size_t> room_cell_start;       // room_cells[start[r], start[r+1]) is room r
 
+  // Per room: 1 when one of its open cells is on the TOP ROW of the world it is in, which is
+  // where every world's sky meets space. Topological, not optical: the sunlight texture is NOT
+  // this question, because glass, diamond and ice pass nine tenths of the beam (textures.h,
+  // `ComputeSunlight`), so a sealed room under a window is lit and is still sealed. Filled by
+  // BuildRoomGraph from the world offsets in force when it ran (`DefineWorldOffsets` marks the
+  // graph dirty, so a world added later is seen at the next rebuild). Read through
+  // `RoomIsPlanetAtmosphere` below.
+  std::vector<uint8_t> open_to_top;
+
   int32_t RoomCount() const { return static_cast<int32_t>(room_size.size()); }
 };
 
@@ -111,6 +120,31 @@ inline bool IsRoomOwned(const RoomGraph& g, int32_t room_id) {
 inline void SetRoomOwned(RoomGraph& g, int32_t room_id, bool owned_by_new_engine) {
   if (room_id < 0) return;
   g.owned[static_cast<size_t>(room_id)] = owned_by_new_engine ? 1 : 0;
+}
+
+// Whether a world's record drives a surface atmosphere at all (sim/environment.h term 2). The
+// one definition the boundary kernel and the promotion gate below both read.
+inline bool AtmosphereBoundaryLive(const World::Environment& env) {
+  return env.boundary_rate > 0.0f && env.surface_pressure_kpa > 0.0f &&
+         env.boundary_element >= 0;
+}
+
+// THE OPEN PLANET IS NEVER A ROOM. A room that reaches its world's top row on a world with a
+// live atmosphere boundary is that planet's atmosphere, and no promotion path may hand it to the
+// mixture: a promoted sky (thousands of cells) would let the boundary pump gas into it without
+// bound (environment.h's mixture branch is the other half of that rule). Stationeers likewise
+// keeps the outside as one global atmosphere that is never a room.
+// A world with no environment record (every vanilla world, every rocket interior) is never
+// refused. O(1): a room lies in one world, so its first cell names the world.
+inline bool RoomIsPlanetAtmosphere(const World& w, const RoomGraph& g, int32_t room) {
+  if (room < 0 || static_cast<size_t>(room) >= g.open_to_top.size()) return false;
+  if (g.open_to_top[static_cast<size_t>(room)] == 0) return false;
+  const size_t begin = g.room_cell_start[static_cast<size_t>(room)];
+  if (begin >= g.room_cells.size()) return false;
+  const int32_t p = g.room_cells[begin];
+  const int32_t pw = w.PaddedWidth();
+  const int32_t world = w.WorldIndexOfGameCell(p % pw - 1, p / pw - 1);
+  return AtmosphereBoundaryLive(w.EnvironmentOfWorld(world));
 }
 
 // THE LIQUID KERNELS' GATE, and deliberately NOT the same predicate as `IsRoomOwned` above.
@@ -153,14 +187,8 @@ inline void SetRoomOwned(RoomGraph& g, int32_t room_id, bool owned_by_new_engine
 // but the consequence is worth stating plainly: over enough ticks, a promoted room with any
 // mixture mass in it converges toward every GAS cell being owned.
 //
-// **A pond in a promoted room WAS reported frozen, and this gate was only half
-// the reason.** The spread above also reached cells holding liquid, because `MixPair` gave to
-// any open cell; a pond cell carrying slots is owned, and every liquid kernel refused it. And a
-// liquid resting on owned gas could neither swap, fall nor flow into it. Both are closed: the
-// mixture is never given to a cell holding liquid (`MixPair`), and liquid meeting mixture gas
-// moves the gas aside (`EvictMixture` and the helpers after `RoomOnCellWoke` below) instead of
-// stopping. This predicate still means "the new engine holds mass here"; what changed is that
-// the liquid kernels now treat such a cell as gas to be displaced, not as a wall.
+// Ownership is of the gas slots only. Liquid in the same cell remains owned by the
+// vanilla liquid movers; it neither carries these slots nor stops moving because of them.
 inline bool IsMixtureOwnedCell(const World& w, const RoomGraph* g, size_t padded) {
   if (g == nullptr) return false;
   if (padded >= g->room_of.size()) return false;
@@ -245,6 +273,21 @@ inline RoomGraph BuildRoomGraph(const World& w, const ElementTable& table, int32
     if (r >= 0 && w.RoomPromoted(p)) g.owned[static_cast<size_t>(r)] = 1;
   }
 
+  // `open_to_top` (see RoomGraph): one walk of each world's top row, O(sum of world widths).
+  g.open_to_top.assign(static_cast<size_t>(g.RoomCount()), 0);
+  for (const World::WorldOffset& o : w.WorldOffsets()) {
+    const int32_t top = o.y + o.h - 1;
+    if (top < 0 || top >= height) continue;
+    const int32_t x0 = o.x < 0 ? 0 : o.x;
+    const int32_t x1 = o.x + o.w > width ? width : o.x + o.w;
+    for (int32_t x = x0; x < x1; ++x) {
+      const size_t idx = static_cast<size_t>(top) * static_cast<size_t>(width) +
+                         static_cast<size_t>(x);
+      const int32_t r = g.room_of[w.Padded(idx)];
+      if (r >= 0) g.open_to_top[static_cast<size_t>(r)] = 1;
+    }
+  }
+
   // Second pass: classify every right/down neighbor pair (same walk MixGridNaive uses) as
   // interior (both cells same room) or boundary (different rooms). A pair with either side
   // not open is dropped entirely — never filed as boundary — since MixPair on a solid cell
@@ -298,14 +341,8 @@ inline void RoomOnCellWoke(RoomGraph& g, size_t padded) {
 
 // ------------------------------------------------------------------ liquid meets the mixture
 //
-// A cell whose PhaseEntry holds liquid (or anything condensed) must not also hold mixture
-// slots. The mixture reuses `PhaseEntry.temperature` as its shared temperature, so a liquid in
-// the same cell would have to share it, and every liquid kernel refuses such a cell
-// (`IsMixtureOwnedCell`). Refusal alone is not enough, because two paths reached it:
-// liquid over mixture gas could neither swap, fall nor flow into it, and `MixPair` spread the
-// mixture into a promoted room's pond cells so the pond itself stopped moving. The helpers
-// below are how liquid now gets through: the gas steps aside, as vanilla's `DisplaceGas` makes
-// a vanilla gas step aside.
+// Liquid films and gas share the cell temperature. Only solids and liquids whose
+// prospective headspace is below epsilon require evacuation before admission.
 inline bool HoldsCondensedMass(const World& w, const ElementTable& table, size_t padded) {
   return table.Phase(w.Phase(padded).element) >= kStateLiquid;
 }
@@ -331,8 +368,13 @@ inline void WakeMixtureCell(World& w, RoomGraph* g, size_t padded) {
 // does not change, and the neighbour settles to its new heat over its new heat capacity. The
 // part of that settle landing on the neighbour's vanilla mass is booked on the ledger the same
 // way `MixPair` books it.
+//
+// `defer_wake` is for a caller holding a throwaway graph (`BuildRoomGraph` on the spot), not
+// the live one: waking through it would clear the target's sleep flag without counting the
+// cell awake in the live graph, and a room whose awake count stays 0 is skipped. Deferred,
+// only the dirty bit is set; `TickRoomPooledMixing` wakes the cell through the live graph.
 inline bool EvictMixture(World& w, const ElementTable& table, RoomGraph* g, size_t cell,
-                         uint16_t rotation) {
+                         uint16_t rotation, bool defer_wake = false) {
   const uint8_t mask = w.GasOccupiedMask(cell);
   if (mask == 0) return true;
   if (g == nullptr || cell >= g->room_of.size()) return false;
@@ -362,7 +404,7 @@ inline bool EvictMixture(World& w, const ElementTable& table, RoomGraph* g, size
     if (x < 1 || x >= pw - 1 || y < 1 || y >= ph - 1) return;
     const size_t c = static_cast<size_t>(y) * static_cast<size_t>(pw) + static_cast<size_t>(x);
     if (c >= g->room_of.size() || g->room_of[c] != room) return;
-    if (HoldsCondensedMass(w, table, c)) return;
+    if (!(GasVolume(w, table, c) > 0.0f)) return;
     if (props[c] & kGasImpermeable) return;
     if (!fits(c)) return;
     target = c;
@@ -405,16 +447,33 @@ inline bool EvictMixture(World& w, const ElementTable& table, RoomGraph* g, size
     w.MutableGasSpecies(cell, s) = kEmptySpecies;
   }
   w.MutableGasOccupiedMask(cell) = 0;
+  w.GasPayloadMove(cell, target, 1.0f);
   w.MutableGasDirty(cell) = 1;
   if (hc_to > 0.0) {
     const double grid_before = GridCellEnergy(w, table, target);
     w.Phase(target).temperature = static_cast<float>(energy_to / hc_to);
     w.NoteEmittedEnergy(GridCellEnergy(w, table, target) - grid_before);
   }
-  WakeMixtureCell(w, g, target);
+  if (defer_wake) {
+    w.MutableGasDirty(target) = 1;
+  } else {
+    WakeMixtureCell(w, g, target);
+  }
   w.MarkProjectDirty(cell);
   w.MarkProjectDirty(target);
   return true;
+}
+
+// Check the prospective liquid write before changing any liquid or gas state.
+// Evacuation is all-or-nothing; failed admission leaves both stores untouched.
+inline bool AdmitLiquid(World& w, const ElementTable& table, RoomGraph* rooms, size_t cell,
+                         uint16_t element, float mass, uint16_t rotation) {
+  if (!w.GasOccupiedMask(cell)) return true;
+  if (GasVolumeForLiquid(table, element, mass) > 0.0f) {
+    WakeMixtureCell(w, rooms, cell);
+    return true;
+  }
+  return EvictMixture(w, table, rooms, cell, rotation);
 }
 
 // Exchanges the mixture slots of two cells, for a swap of their PhaseEntries (`SwapCells`):
@@ -442,7 +501,7 @@ inline void EvictMixtureFromCondensedCells(World& w, const ElementTable& table, 
   for (size_t c = 0; c < w.GameCount(); ++c) {
     const size_t p = w.Padded(c);
     if (w.GasOccupiedMask(p) == 0) continue;
-    if (!HoldsCondensedMass(w, table, p)) continue;
+    if (GasVolume(w, table, p) > 0.0f) continue;
     EvictMixture(w, table, &g, p, rotation);
   }
 }
@@ -531,7 +590,16 @@ inline void StirRoomPooled(World& w, const ElementTable& table, RoomGraph& g, fl
 inline void TickRoomPooledMixing(World& w, const ElementTable& table, RoomGraph& g, float rate,
                                   std::vector<uint8_t>& stable, int sleep_threshold,
                                   float stir_share = 0.0f) {
-  for (size_t c = 0; c < w.GameCount(); ++c) w.MutableGasDirty(w.Padded(c)) = 0;
+  for (size_t c = 0; c < w.GameCount(); ++c) {
+    const size_t p = w.Padded(c);
+    // Liquid movement can change headspace between mixing ticks, including in drain-side
+    // helpers without a RoomGraph pointer. Apply those wakeups before clearing the dirty bit.
+    if (w.GasDirty(p) && w.GasOccupiedMask(p)) {
+      WakeMixtureCell(w, &g, p);
+      stable[c] = 0;
+    }
+    w.MutableGasDirty(p) = 0;
+  }
   MixRoomPooled(w, table, g, rate);
   if (stir_share > 0.0f) StirRoomPooled(w, table, g, stir_share);
   for (size_t c = 0; c < w.GameCount(); ++c) {
@@ -674,6 +742,33 @@ inline bool ComputeRoomAggregate(const World& w, const ElementTable& table, cons
   return true;
 }
 
+// One cell's half of `PromoteRoomAndAbsorbGas` below, shared by promotion and by the per-tick
+// sweep after it. Returns the kilograms moved (0 for a liquid, vacuum or empty cell, or one whose slots are full
+// of other species). The caller has already decided the cell's room is promoted.
+inline float AbsorbVanillaGasCell(World& w, const ElementTable& table, RoomGraph& g, size_t p,
+                                  uint16_t vacuum) {
+  PhaseEntry& c = w.Phase(p);
+  if (table.Phase(c.element) != kStateGas || !(c.mass > 0.0f)) return 0.0f;
+  const int slot = FindOrClaimSlot(w, p, c.element);
+  if (slot < 0) return 0.0f;
+  const float m = c.mass;
+  w.MutableGasMass(p, slot) += m;
+  w.MutableGasDirty(p) = 1;
+  w.NoteConsumed(m);
+  w.NoteConsumedEnergy(-static_cast<double>(m) *
+                       static_cast<double>(table.At(c.element).specificHeatCapacity) *
+                       static_cast<double>(c.temperature));
+  c.element = vacuum;
+  c.mass = 0.0f;
+  w.MarkProjectDirty(p);
+  w.TouchSubstance(p);
+  if (w.GasSleeping(p)) {
+    w.MutableGasSleeping(p) = 0;
+    RoomOnCellWoke(g, p);
+  }
+  return m;
+}
+
 // ------------------------------------------------------------------ promote and absorb
 //
 // A room handed to the mixture WITH its gas (ext::kSetBlockedGasAddPolicy).
@@ -712,26 +807,39 @@ inline float PromoteRoomAndAbsorbGas(World& w, const ElementTable& table, RoomGr
   for (size_t i = begin; i < end; ++i) {
     const size_t p = static_cast<size_t>(g.room_cells[i]);
     w.MutableRoomPromoted(p) = 1;
-    PhaseEntry& c = w.Phase(p);
-    if (table.Phase(c.element) != kStateGas || !(c.mass > 0.0f)) continue;
-    const int slot = FindOrClaimSlot(w, p, c.element);
-    if (slot < 0) continue;
-    const float m = c.mass;
-    w.MutableGasMass(p, slot) += m;
-    w.MutableGasDirty(p) = 1;
-    w.NoteConsumed(m);
-    w.NoteConsumedEnergy(-static_cast<double>(m) *
-                         static_cast<double>(table.At(c.element).specificHeatCapacity) *
-                         static_cast<double>(c.temperature));
-    c.element = vacuum;
-    c.mass = 0.0f;
-    w.MarkProjectDirty(p);
-    w.TouchSubstance(p);
-    if (w.GasSleeping(p)) {
-      w.MutableGasSleeping(p) = 0;
-      RoomOnCellWoke(g, p);
+    moved += AbsorbVanillaGasCell(w, table, g, p, vacuum);
+  }
+  return moved;
+}
+
+// ------------------------------------------------------------------ the standing absorb sweep
+//
+// Promotion absorbs a room's vanilla gas ONCE. Vanilla gas can still arrive in a promoted cell
+// afterwards from every native writer that places gas with no room in hand: a liquid's off-gas
+// (`DoLiquidOffGas`, physics.h, `DisplaceGas(..., nullptr, ...)`), sublimation (`DoSublimation`),
+// a falling liquid's displaced gas (`SpawnFallingLiquid`) and the two cellmod.h displacements.
+// Every reader of a promoted room ignores that gas except the vanilla-grid readers, and the vent
+// that should remove it is mixture-only, so it stays forever (polluted oxygen off-gassed above
+// an airlock floor would hold its sensor above a vacuum target, and the drain would never
+// finish).
+//
+// Rather than giving each writer a room pointer (five sites, and a sixth the day one is added),
+// this one sweep runs before every mixing tick and moves any vanilla gas in a promoted room's
+// open cells into the mixture, with `AbsorbVanillaGasCell`'s booking. It is the same move
+// promotion makes, so a promoted room means one thing: no gas cell in it keeps vanilla mass past
+// a mixing tick (a cell with all eight slots full of other species excepted, as at promotion).
+// O(promoted cells) per mixing tick; inert when no room is promoted. Returns the kilograms moved.
+inline float AbsorbVanillaGasInOwnedRooms(World& w, const ElementTable& table, RoomGraph& g) {
+  const uint16_t vacuum = table.VacuumIndex();
+  float moved = 0.0f;
+  const int32_t rooms = g.RoomCount();
+  for (int32_t r = 0; r < rooms; ++r) {
+    if (!IsRoomOwned(g, r)) continue;
+    const size_t begin = g.room_cell_start[static_cast<size_t>(r)];
+    const size_t end = g.room_cell_start[static_cast<size_t>(r) + 1];
+    for (size_t i = begin; i < end; ++i) {
+      moved += AbsorbVanillaGasCell(w, table, g, static_cast<size_t>(g.room_cells[i]), vacuum);
     }
-    moved += m;
   }
   return moved;
 }
